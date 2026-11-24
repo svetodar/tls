@@ -16,6 +16,7 @@ type
   published
     procedure TestIsPrime;
     procedure TestGenerateAndRoundTrip;
+    procedure TestFromPrivate;
     procedure TestPKCS1v15SignVerify;
     procedure TestPKCS1v15Tampered;
     procedure TestPSSSignVerify;
@@ -23,6 +24,7 @@ type
     procedure TestPSSTampered;
     procedure TestOidToDerBytes;
     procedure TestPKCS1v15EncodeDecode;
+    procedure TestPKCS1v15DigestInfoVectors;
     procedure TestRSADPVectors;
     procedure TestRSASP1Vectors;
   end;
@@ -88,6 +90,97 @@ begin
     Check(dec.Equal(msg), 'PublicEncrypt/PrivateDecrypt round-trip');
   finally
     key.Free;
+  end;
+end;
+
+procedure TRSATests.TestFromPrivate;
+const
+  OID = '1.2.840.113549.1.1.11';
+var
+  gen, key, badKey: TRSAKey;
+  n, e, d, p, q, two, wrongN: TBN;
+  msg, enc, dec: TBN;
+  hash: TBytes;
+  sig: TBN;
+  raised: Boolean;
+begin
+  { Build a real key with Generate (whose primitives are pinned by the NIST
+    vectors below), take the components out as clones and feed them back
+    through FromPrivate: the imported key must decrypt and sign exactly like
+    the generated one. }
+  gen := TRSAKey.Create;
+  try
+    gen.Generate(512);
+    n := gen.N.Clone;
+    e := gen.E.Clone;
+    d := gen.D.Clone;
+    p := gen.P.Clone;
+    q := gen.Q.Clone;
+    try
+      key := TRSAKey.FromPrivate(n, e, d, p, q);
+      try
+        msg := TBN.FromHex('CAFEBABE00012345');
+        enc := key.PublicEncrypt(msg);
+        dec := key.PrivateDecrypt(enc);
+        Check(dec.Equal(msg), 'FromPrivate: encrypt/decrypt round-trip');
+        dec.Free;
+        enc.Free;
+
+        hash := SHA256Str('from private key');
+        sig := key.SignPKCS1v15(hash, OID);
+        Check(key.VerifyPKCS1v15(sig, hash, OID),
+          'FromPrivate: PKCS1v15 sign/verify');
+        sig.Free;
+
+        { The setters clone the value and release the previous one; the
+          caller keeps ownership of its own TBNs. }
+        key.D := d;
+        key.P := p;
+        key.Q := q;
+        enc := key.PublicEncrypt(msg);
+        dec := key.PrivateDecrypt(enc);
+        Check(dec.Equal(msg), 'D/P/Q setters: decrypt round-trip after re-set');
+        dec.Free;
+        enc.Free;
+        msg.Free;
+
+        raised := False;
+        try
+          key.D := nil;
+        except
+          raised := True;
+        end;
+        Check(raised, 'SetD: nil private exponent rejected');
+
+        { A private part that does not match the modulus must be rejected. }
+        raised := False;
+        badKey := nil;
+        two := TBN.FromQWord(2);
+        try
+          wrongN := n.Add(two);
+          try
+            badKey := TRSAKey.FromPrivate(wrongN, e, d, p, q);
+            badKey.Free;
+          except
+            raised := True;
+          end;
+          wrongN.Free;
+        finally
+          two.Free;
+        end;
+        Check(raised, 'FromPrivate: p*q <> n rejected');
+      finally
+        key.Free;
+      end;
+    finally
+      n.Free;
+      e.Free;
+      d.Free;
+      p.Free;
+      q.Free;
+    end;
+  finally
+    gen.Free;
   end;
 end;
 
@@ -248,6 +341,83 @@ begin
   Check(match, 'Decoded digest matches');
   Check(PKCS1v15Decode(em, '1.2.840.113549.1.1.12', modLen) = nil,
     'Wrong OID rejected');
+end;
+
+{ RFC 8017 Appendix A.2.4, note 1, publishes the DER encoding T of DigestInfo
+  for every hash function RSASSA-PKCS1-v1_5 uses. Every length field is the
+  content length of the element it describes (outer SEQUENCE = the TLV totals
+  of its two children, AlgorithmIdentifier = OID TLV + NULL TLV), so T is
+  fixed byte-for-byte. PKCS1v15Encode must produce exactly these bytes: an
+  inner SEQUENCE whose length counts the OID header twice is rejected by an
+  external verifier, which is what the openssl cross-check in
+  tests/test_privkey.pas caught. The OIDs here are the hash OIDs (id-md5,
+  id-sha1, id-sha224/256/384/512) that a PKCS#1 v1.5 DigestInfo carries, not
+  the *WithRSAEncryption ones. }
+procedure TRSATests.TestPKCS1v15DigestInfoVectors;
+const
+  ModLen = 256;
+  { DigestInfo prefix = T without the digest, copied from RFC 8017 A.2.4. }
+  MD5_T    = '3020300C06082A864886F70D020505000410';
+  SHA1_T   = '3021300906052B0E03021A05000414';
+  SHA224_T = '302D300D06096086480165030402040500041C';
+  SHA256_T = '3031300D060960864801650304020105000420';
+  SHA384_T = '3041300D060960864801650304020205000430';
+  SHA512_T = '3051300D060960864801650304020305000440';
+
+  { Bytes -> uppercase hex; there is no System.HexToBytes, and comparing hex
+    strings keeps the published vector readable in the assertion. }
+  function HexUpper(const B: TBytes): string;
+  var
+    i: LongInt;
+    s: string;
+  begin
+    s := '';
+    for i := 0 to Length(B) - 1 do
+      s := s + IntToHex(B[i], 2);
+    Result := s;
+  end;
+
+  { Encodes a digest of DigestLen bytes and checks that EM ends with the
+    published T followed by the digest. The digest content is a fixed pattern:
+    the encoding does not depend on it. }
+  procedure CheckDigestInfo(const AOid, AT: string; DigestLen: LongInt);
+  var
+    digest, emBytes, decoded: TBytes;
+    em: TBN;
+    i: LongInt;
+    tail: string;
+  begin
+    SetLength(digest, DigestLen);
+    for i := 0 to DigestLen - 1 do
+      digest[i] := Byte($A0 + i);
+    em := PKCS1v15Encode(digest, AOid, ModLen);
+    try
+      emBytes := em.ToBytes(True);
+      { The leading 00 of EM is not part of the integer value, so ToBytes
+        returns ModLen-1 bytes starting at the block type. }
+      Check(Length(emBytes) = ModLen - 1,
+        AOid + ': EM is ModLen bytes, minus the stripped 00');
+      Check(emBytes[0] = $01, AOid + ': EM block type is 01');
+      tail := Copy(HexUpper(emBytes),
+        (Length(emBytes) - (Length(AT) div 2) - DigestLen) * 2 + 1,
+        Length(AT) + 2 * DigestLen);
+      Check(tail = AT + HexUpper(digest),
+        AOid + ': DigestInfo matches RFC 8017 A.2.4');
+      decoded := PKCS1v15Decode(em, AOid, ModLen);
+      Check(decoded <> nil, AOid + ': published DigestInfo decodes');
+      Check(Length(decoded) = DigestLen, AOid + ': decoded digest length');
+    finally
+      em.Free;
+    end;
+  end;
+
+begin
+  CheckDigestInfo('1.2.840.113549.2.5', MD5_T, 16);
+  CheckDigestInfo('1.3.14.3.2.26', SHA1_T, 20);
+  CheckDigestInfo('2.16.840.1.101.3.4.2.4', SHA224_T, 28);
+  CheckDigestInfo('2.16.840.1.101.3.4.2.1', SHA256_T, 32);
+  CheckDigestInfo('2.16.840.1.101.3.4.2.2', SHA384_T, 48);
+  CheckDigestInfo('2.16.840.1.101.3.4.2.3', SHA512_T, 64);
 end;
 
 {--- NIST CAVP fixed vectors ---}

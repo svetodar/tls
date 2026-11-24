@@ -14,7 +14,7 @@ it:
 [1] rsa, ec, x25519, dh            (use [0])
 [2] asn1 -> x509 -> certstore      (verification uses [1] and sha2)
                    roottable -> roots   (embedded root snapshot)
-                   privkey              (server keys, planned — task 21)
+                   privkey              (server key import — task 21)
 [3] prf, tls12, tls13              (use everything below)
     tls12server, tls13server       (planned — tasks 22, 23)
 [4] tls.tlssocket, examples        (use [3])
@@ -27,9 +27,15 @@ knows about the root resource, and neither `tls.roottable` nor `tls.roots`
 adds an external dependency — the snapshot is carried inside the executable
 and parsed by this library.
 
+`tls.privkey` is the only place server key material enters the library: it
+decodes PEM/DER with `tls.asn1` and fills the layer-1 key objects (`tls.rsa`,
+`tls.ec`). Nothing below it knows about PEM or private keys, and the layer-3
+server units (tasks 22, 23) receive keys only as objects produced here — never
+as bytes read from a file.
+
 The server units marked *planned* belong to milestone H
 ([`plan-server.md`](plan-server.md)) and do not exist yet; they will be added
-by tasks 21–24 and documented here when they ship. They reuse the layer-3
+by tasks 22–24 and documented here when they ship. They reuse the layer-3
 record/handshake code and speak through the same `ITLSTransport`.
 
 ## Units
@@ -42,15 +48,16 @@ record/handshake code and speak through the same `ITLSTransport`.
 | `tls.hmac` | HMAC (RFC 2104) over the SHA-2 family. | `tls.sha2` |
 | `tls.aes` | AES-128/192/256; CBC (with PKCS#7) and GCM. | — |
 | `tls.chacha20` | ChaCha20, Poly1305 and the ChaCha20-Poly1305 AEAD (RFC 8439). | — |
-| `tls.rsa` | RSA key parsing/generation; PKCS#1 v1.5 and PSS signatures; RSAES-PKCS1-v1_5. | `tls.bn`, `tls.rand`, `tls.sha2` |
-| `tls.ec` | NIST P-256/P-384: point arithmetic, ECDH, ECDSA. | `tls.bn`, `tls.rand`, `tls.sha2` |
+| `tls.rsa` | RSA key parsing/generation; PKCS#1 v1.5 and PSS signatures; RSAES-PKCS1-v1_5. `FromPrivate(n, e, d, p, q)` builds a key that carries the private part (all components cloned, `p*q = n` and `d < n` required) and `D`/`P`/`Q` are writable setters that clone the given value and release the previous one, so `tls.privkey` can hand a parsed PKCS#1 key to the server (task 21). The PKCS#1 v1.5 `DigestInfo` encoder is minimal — byte-identical with what `openssl dgst -sign` writes. | `tls.bn`, `tls.rand`, `tls.sha2` |
+| `tls.ec` | NIST P-256/P-384: point arithmetic, ECDH, ECDSA. `TECKeypair` (private scalar + public point) is the object an imported EC key is returned in, together with the `TECCurve` it lives on. | `tls.bn`, `tls.rand`, `tls.sha2` |
 | `tls.x25519` | X25519 (Curve25519 Diffie–Hellman, RFC 7748): constant-structure Montgomery ladder over GF(2^255−19) in radix 2^51. | `tls.rand` |
 | `tls.dh` | Finite-field Diffie-Hellman (DHE), standard groups. | `tls.bn`, `tls.rand` |
-| `tls.asn1` | ASN.1/DER parser and encoder. | — |
+| `tls.asn1` | ASN.1/DER parser and encoder. `TASN1Node.AddChild` and the `ASN1_Build*` helpers (SEQUENCE/SET, INTEGER from a `TBN` or a small number, BOOLEAN, NULL, OID, BIT STRING, OCTET STRING, PrintableString/UTF8String, UTCTime, explicit context tag `[n]`) assemble a node tree for DER generation on the test side; every builder is minimal-encoded and takes ownership of the children it is given. `EKeyImportError`, derived from `EASN1Error`, is the typed error for private-key import. | — |
 | `tls.x509` | X.509 v3 certificate parsing (subject/issuer, validity, SPKI, extensions). | `tls.asn1`, `tls.bn`, `tls.ec`, `tls.rsa` |
 | `tls.certstore` | Trust store, chain building and signature/validity verification; `TCertStore` keeps a lookup index (canonical subject name and SKI, built as certificates are added) and tracks ownership (`Add` vs `AddOwnedCert`); PEM input comes from memory (`LoadPEMFromMemory`), from a stream (`LoadBundleFromStream`) or, as thin file wrappers, from `LoadPEM`/`LoadBundle`; `LoadWindowsSystemStore` (Windows only) populates a store from the system `Root`/`CA` stores via `crypt32.dll` (raises `TWinCertStoreError` on failure). | `tls.x509`, `tls.rsa`, `tls.ec`, `tls.sha2`, `tls.asn1` |
 | `tls.roottable` | Binary format of the embedded root table (header, 34-byte records, DER blobs, SHA-256 of the payload): validated `DecodeRootTable`, `CertStoreFromTable`/`BuildCertStore` builders that skip `DISTRUSTED` roots, typed `ECertBundleError`. No file or OS access. | `tls.certstore`, `tls.x509`, `tls.asn1` |
 | `tls.roots` | The only unit naming the root resource: `{$R tlsroots.res}` under `{$ifndef TLS_NO_EMBEDDED_ROOTS}`, `RT_RCDATA` named `TLSROOTS`, SHA-256 self-check of every read (`VerifyEmbeddedRootsSha256`), lazily built process-wide `EmbeddedRoots` store plus `EmbeddedRootsDate`, `EmbeddedRootsIsStale` and `ReleaseEmbeddedRoots`. | `tls.certstore`, `tls.roottable` |
+| `tls.privkey` | Private-key import for the server (task 21, stage S1): PEM header dispatch (`SplitPEMKey` — `RSA PRIVATE KEY` = PKCS#1, `PRIVATE KEY` = PKCS#8, `EC PRIVATE KEY` = SEC1, first block wins) and bare-DER dispatch by structure shape (`DetectDERKey`) both yield a `TKeyBlob` (format + DER). Parsers: `ParsePKCS1PrivateKey` (RFC 8016 A1.2.1 — version 0, positively minimal INTEGERs, `p*q = n`, `d < n`, `e > 1`, matching `dp`/`dq`/`c`) → `TRSAKey`; `ParsePKCS8PrivateKey` (RFC 5958 envelope, `id-rsaEncryption`/`id-ecPublicKey`, optional NULL or supported curve OID) with `ParsePKCS8RSAPrivateKey` and `ParsePKCS8ECPrivateKey` on top of it; `ParseSEC1ECPrivateKey` (RFC 5915 — version 1, fixed-size scalar in [1, n−1], public point on the curve and equal to scalar·G, curve from the named OID or from the scalar length) → `TECKeypair` plus the curve, wrapped by `TECPrivateKey` (owns curve + pair, `Sign`/`Verify`/`PublicPointBytes`). `ENCRYPTED PRIVATE KEY` and `EncryptedPrivateKeyInfo`/PBES OIDs are rejected, never decrypted. Every malformed input raises `EKeyImportError` before any key object exists; the returned object owns its secret material. | `tls.asn1`, `tls.rsa`, `tls.ec`, `tls.bn` |
 | `tls.prf` | TLS 1.2 PRF and key-schedule helpers (RFC 5246, RFC 7627). | `tls.hmac` |
 | `tls.tls12` | TLS 1.2 client: record layer, handshake, AEAD record protection, alerts, `ITLSTransport`, high-level `TTLS12Client`. | `tls.bn`, `tls.rand`, `tls.sha2`, `tls.hmac`, `tls.aes`, `tls.chacha20`, `tls.rsa`, `tls.ec`, `tls.dh`, `tls.prf`, `tls.x509`, `tls.certstore` |
 | `tls.tls13` | TLS 1.3 client (RFC 8446): HKDF key schedule, AEAD-only record layer, 1-RTT handshake, `TTLS13Client`; HelloRetryRequest/0-RTT are rejected. | `tls.tls12`, `tls.sha2`, `tls.hmac`, `tls.rand`, `tls.bn`, `tls.ec`, `tls.x25519`, `tls.rsa`, `tls.x509`, `tls.certstore`, `tls.aes`, `tls.chacha20` |
@@ -191,6 +198,46 @@ the Windows system store, and a consumer that wants the embedded roots creates
 the store with `EmbeddedRoots` and assigns it. Wiring it into the socket
 handler and the examples is a separate task.
 
+## Private key import
+
+`tls.privkey` turns PEM or DER key material into usable key objects for the
+server side (tasks 22, 23). It is the only reader of private keys in the
+library.
+
+- **Dispatch.** `SplitPEMKey` finds the first private-key block in a PEM text
+  and reports its format by exact header match — `RSA PRIVATE KEY` (PKCS#1),
+  `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC1) — so `PRIVATE KEY` is never
+  mistaken for `RSA PRIVATE KEY` or for `ENCRYPTED PRIVATE KEY`. `DetectDERKey`
+  routes a bare DER blob by its shape: a version INTEGER followed by an INTEGER
+  is PKCS#1, by an OCTET STRING is SEC1, by an AlgorithmIdentifier SEQUENCE is
+  PKCS#8 whose algorithm OID says RSA or EC. Both return a `TKeyBlob`
+  (format + DER bytes) and read no key fields.
+- **Formats.** PKCS#1 RSAPrivateKey (RFC 8016 A1.2.1), PKCS#8 PrivateKeyInfo
+  (RFC 5958) and SEC1 ECPrivateKey (RFC 5915); P-256 and P-384 only. An
+  `ENCRYPTED PRIVATE KEY` block, a version-less `EncryptedPrivateKeyInfo`
+  structure and any PBES1/PBES2 algorithm OID are rejected, never decrypted.
+- **Validation before any object exists.** The version value, positively and
+  minimally encoded INTEGERs, `p*q = n`, `d < n`, `e > 1`,
+  `dp = d mod (p-1)`, `dq = d mod (q-1)`, `c = q^-1 mod p`; an EC scalar that is
+  exactly the field size of the curve and lies in [1, n−1], and a public point
+  on the curve equal to scalar·G (derived from the scalar when the structure
+  carries no public key). A failure raises `EKeyImportError` and releases
+  everything built so far, so no partially filled key is ever returned.
+- **Ownership.** The returned `TRSAKey` owns clones of its five components. The
+  EC parsers hand out a `TECKeypair` and a `TECCurve` owned by the caller, and
+  `TECPrivateKey` takes ownership of both and frees both; it exposes
+  `Sign`/`Verify` (ECDSA with the hash the curve selects) and
+  `PublicPointBytes` (the uncompressed SEC1 point a Certificate message
+  carries). Keys travel to the server as objects — the library never writes key
+  material out.
+- **Test-side certificates.** The DER builders added to `tls.asn1` let the tests
+  produce certificates with the library itself, without `openssl`:
+  `BuildSelfSignedCertificate`/`CertificatePEM` in `tests/e2e_support.pas` and
+  the standalone `tests/tools/certgen.lpr` build self-signed RSA and EC
+  certificates over the TBSCertificate's own DER bytes, and
+  `tests/fixtures/gen_certs.sh` uses that generator for the fixture certificates
+  that the interop tests serve. They are test helpers, not library API.
+
 ## TLS 1.2 client
 
 `tls.tls12` implements the client side of RFC 5246:
@@ -280,9 +327,12 @@ only as a server/interoperability partner.
 
 - Units are named `tls.<area>.pas`; the `tls.` prefix avoids collisions with
   RTL/FCL units.
-- Errors are typed (`EBNError`, `EASN1Error`, `EX509Error`,
-  `ECertBundleError`, `TWinCertStoreError`, `ETLS12Error`, `ETLS13Error`, …)
-  and raised on malformed input rather than returning partial data.
+- Errors are typed (`EBNError`, `EASN1Error`, `EKeyImportError` (from
+  `EASN1Error`), `EX509Error`, `ECertBundleError`, `TWinCertStoreError`,
+  `ETLS12Error`, `ETLS13Error`, …) and raised on malformed input rather than
+  returning partial data.
+- Server key material enters the library only through `tls.privkey` and is
+  handed on as an object; it is never serialized to disk, logged or embedded.
 - Secret-dependent comparisons are constant-time; secret material is never
   logged.
 - Randomness for keys, nonces and IVs comes from `tls.rand` only.

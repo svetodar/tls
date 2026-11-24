@@ -6,7 +6,8 @@
 #   make build      build the test runner only
 #   make test       run the unit tests
 #   make leaktest   build the runner with heap tracing and run the leak checks
-#   make fixtures   (re)generate tests/fixtures with OpenSSL and Python 3
+#   make certgen    build the self-signed certificate generator gen_certs.sh calls
+#   make fixtures   (re)generate tests/fixtures with OpenSSL, Python 3 and certgen
 #   make roots      regenerate src/tlsroots.res from certs/ (FPC fpcres)
 #   make check-roots verify that the committed src/tlsroots.res matches certs/
 #   make clean      remove build output
@@ -28,6 +29,10 @@ endif
 TESTAPP := $(BIN)/testrunner$(EXEEXT)
 LEAKAPP := $(BIN)/testrunner_leak$(EXEEXT)
 EXAMPLEAPP := $(BIN)/https_client$(EXEEXT)
+# The self-signed certificate generator tests/fixtures/gen_certs.sh calls
+# (task 21). A standalone program, like $(ROOTSGEN): never linked into the
+# library or the test runner.
+CERTGEN := $(BIN)/certgen$(EXEEXT)
 
 # -O2 -gl: optimisation plus debug information; -Fusrc: unit search path.
 FPCFLAGS := -O2 -gl -Fusrc
@@ -137,13 +142,32 @@ $(LEAKAPP): $(TESTUNITS) $(TESTS)/testrunner.lpr $(SOURCES) | check-roots-file
 	$(FPC) $(LEAKFLAGS) -Fu$(TESTS) -FU$(LEAKLIB) -FE$(BIN) \
 	  -o$(LEAKAPP) $(TESTS)/testrunner.lpr
 
+# Leak checks run suite by suite: consoletestrunner keeps only the last
+# "--suite=" value it is given, so each suite gets its own invocation.
+# TCertVerifyTests covers the certificate path, TPrivKeyTests the server key
+# import paths (PKCS#1, PKCS#8, SEC1, PEM and DER, plus the refusal paths).
+# A failing suite exits non-zero and stops the target.
 leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TCertVerifyTests --format=plain
+	$(LEAKAPP) --suite=TPrivKeyTests --format=plain
 
 # Regenerate certificate and DER fixtures. Requires `openssl` and `python3`.
+# certgen is built first: gen_certs.sh calls it for the self-signed server
+# certificates (task 21) and skips them with a warning when it is missing.
 # The key files produced here are git-ignored: they are test data only.
-fixtures:
+fixtures: $(CERTGEN)
 	./$(TESTS)/fixtures/gen_certs.sh
+
+# The certificate generator links tests/e2e_support.pas, whose
+# BuildSelfSignedCertificate is the helper both the fixtures script and the e2e
+# tests use, so the test unit path goes on the compiler command line. It gets
+# its own unit output directory, like the roots generator.
+$(CERTGEN): $(TESTS)/tools/certgen.lpr $(TESTS)/e2e_support.pas $(SOURCES)
+	@$(GMKDIR) $(BUILD)/certgen $(BIN)
+	$(FPC) $(FPCFLAGS) -Fu$(TESTS) -FU$(BUILD)/certgen -o$(CERTGEN) \
+	  $(TESTS)/tools/certgen.lpr
+
+certgen: $(CERTGEN)
 
 # --- Embedded roots: rules (task 19) ----------------------------------------
 
@@ -225,5 +249,5 @@ clean:
 # $(ROOTSRES) is deliberately left alone: it is a committed source of the unit,
 # not build output. Remove it only to force `make roots`.
 
-.PHONY: all build test leaktest fixtures roots check-roots check-roots-file \
+.PHONY: all build test leaktest fixtures certgen roots check-roots check-roots-file \
 	check-fpcres example check-no-openssl clean

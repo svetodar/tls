@@ -143,6 +143,185 @@ openssl x509 -req -in leaf_ec.csr -CA ca_ec.crt -CAkey ca_ec.key \
   -out leaf_ec.crt 2>/dev/null
 
 # ============================================================
+# Server private keys in every encoding tls.privkey reads (task 21).
+#
+# All of these are git-ignored (`*.key`): `make fixtures` rebuilds them, and
+# the tests compare the parsed key against the values the generator publishes
+# (`openssl rsa -modulus`, `openssl ec -pubout`), never against our own
+# encoder. One key per algorithm is generated and then re-encoded, so the
+# PKCS#1 / PKCS#8 / SEC1 variants of the same key must parse to identical
+# material — the cross-check at the end of this section asserts that.
+# ============================================================
+
+# --- RSA 2048: PKCS#8 PEM is the generated form, the rest are re-encodings ---
+openssl genrsa -out srv_rsa_pkcs8.key 2048 2>/dev/null
+openssl rsa -in srv_rsa_pkcs8.key -traditional -out srv_rsa_pkcs1.key 2>/dev/null
+openssl rsa -in srv_rsa_pkcs8.key -traditional -outform DER -out srv_rsa_pkcs1_der.key 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in srv_rsa_pkcs1.key -outform DER -out srv_rsa_pkcs8_der.key 2>/dev/null
+
+# Encrypted PKCS#8 (PBES2): tls.privkey must reject it, never decrypt it.
+openssl pkcs8 -topk8 -in srv_rsa_pkcs8.key -passout pass:testpass \
+  -out srv_rsa_enc_pkcs8.key 2>/dev/null
+
+# --- EC P-256: SEC1 PEM is the generated form, PKCS#8 is a re-encoding ---
+openssl ecparam -name prime256v1 -genkey -noout -out srv_ec_p256_sec1.key 2>/dev/null
+openssl ec -in srv_ec_p256_sec1.key -outform DER -out srv_ec_p256_sec1_der.key 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in srv_ec_p256_sec1.key -out srv_ec_p256_pkcs8.key 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in srv_ec_p256_sec1.key -outform DER -out srv_ec_p256_pkcs8_der.key 2>/dev/null
+
+# --- EC P-384 ---
+openssl ecparam -name secp384r1 -genkey -noout -out srv_ec_p384_sec1.key 2>/dev/null
+openssl ec -in srv_ec_p384_sec1.key -outform DER -out srv_ec_p384_sec1_der.key 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in srv_ec_p384_sec1.key -out srv_ec_p384_pkcs8.key 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in srv_ec_p384_sec1.key -outform DER -out srv_ec_p384_pkcs8_der.key 2>/dev/null
+
+# --- PEM headers produced, for the reader dispatch in tls.privkey ---
+for f in srv_rsa_pkcs1.key srv_rsa_pkcs8.key srv_ec_p256_sec1.key \
+         srv_ec_p256_pkcs8.key srv_ec_p384_sec1.key srv_ec_p384_pkcs8.key \
+         srv_rsa_enc_pkcs8.key; do
+  printf "%-24s %s\n" "$f" "$(head -n 1 "$f")"
+done
+
+# --- Cross-check: every encoding of one key publishes the same parameters ---
+rsa_modulus=$(openssl rsa -in srv_rsa_pkcs1.key -modulus -noout)
+for f in srv_rsa_pkcs8.key srv_rsa_pkcs1_der.key srv_rsa_pkcs8_der.key; do
+  m=$(openssl rsa -in "$f" -modulus -noout)
+  if [ "$m" != "$rsa_modulus" ]; then
+    echo "ERROR: $f modulus differs from srv_rsa_pkcs1.key" >&2
+    exit 1
+  fi
+done
+for curve in p256 p384; do
+  pub=$(openssl ec -in "srv_ec_${curve}_sec1.key" -pubout 2>/dev/null)
+  for f in "srv_ec_${curve}_pkcs8.key" "srv_ec_${curve}_sec1_der.key" \
+           "srv_ec_${curve}_pkcs8_der.key"; do
+    p=$(openssl ec -in "$f" -pubout 2>/dev/null)
+    if [ "$p" != "$pub" ]; then
+      echo "ERROR: $f public point differs from srv_ec_${curve}_sec1.key" >&2
+      exit 1
+    fi
+  done
+done
+echo "RSA modulus and EC public points match across all encodings."
+
+# ============================================================
+# Self-signed certificates for the server keys (task 21).
+#
+# These certificates are built by tests/tools/certgen.lpr — the library's own
+# DER builder, signing with the key imported through tls.privkey — not by
+# openssl, so the certificate encoder is exercised by our code and then checked
+# against an independent reference:
+#   * the public key the certificate publishes must be the key's own public key
+#     (`openssl x509 -pubkey` against `openssl rsa/ec -pubout`),
+#   * the signature must verify with `openssl dgst -verify` over the
+#     TBSCertificate bytes and the signature bytes certgen writes alongside the
+#     certificate,
+#   * a CA certificate must pass `openssl verify`, and the extensions openssl
+#     prints must say what the certificate is for (CA:TRUE + Certificate Sign
+#     for an anchor, CA:FALSE + DNS names + Server Authentication for a leaf).
+#
+# Only PEM is written (`*.pem` is git-ignored): the serial number is random, so
+# a regenerated certificate is never byte-identical and must not be committed.
+# ============================================================
+CERTGEN="../../bin/certgen"
+CHECKDIR="selfsigned.check"
+mkdir -p "$CHECKDIR"
+
+if [ ! -x "$CERTGEN" ] && command -v fpc > /dev/null 2>&1; then
+  mkdir -p ../../build/certgen ../../bin
+  # The unit paths are relative to this directory, not to the repository root,
+  # so both src/ and tests/ are named explicitly (make passes -Fusrc instead).
+  fpc -O2 -gl -Fu../../src -Fu../../tests -FU../../build/certgen \
+    -o../../bin/certgen ../../tests/tools/certgen.lpr > /dev/null || true
+fi
+
+fail_with() {
+  echo "ERROR: $1" >&2
+  exit 1
+}
+
+# certgen --key KEY --out CERT [--ca], writing the signed TBSCertificate and the
+# signature next to the certificate for the openssl checks below.
+gen_selfsigned() {
+  local key="$1" cert="$2" cn="$3" names="$4" ca="$5" extra=""
+  if [ "$ca" = "1" ]; then extra="--ca"; fi
+  "$CERTGEN" --key "$key" --out "$cert" --cn "$cn" --names "$names" \
+    --tbs-out "$CHECKDIR/${cert}.tbs" --sig-out "$CHECKDIR/${cert}.sig" $extra \
+    || fail_with "certgen failed for $key -> $cert"
+}
+
+# Checks one generated certificate against openssl. digest is the hash the
+# certificate signs with (sha256 for RSA and P-256, sha384 for P-384), alg the
+# signature algorithm OID name openssl prints for it, and ca says whether the
+# certificate is a trust anchor or a server certificate.
+verify_selfsigned() {
+  local cert="$1" key="$2" digest="$3" alg="$4" ca="$5" text=""
+  openssl x509 -in "$cert" -pubkey -noout > "$CHECKDIR/cert.pub.pem"
+  openssl rsa -in "$key" -pubout -out "$CHECKDIR/key.pub.pem" 2> /dev/null \
+    || openssl ec -in "$key" -pubout -out "$CHECKDIR/key.pub.pem" 2> /dev/null \
+    || fail_with "openssl could not read the public key of $key"
+  cmp -s "$CHECKDIR/cert.pub.pem" "$CHECKDIR/key.pub.pem" \
+    || fail_with "$cert publishes a public key different from $key"
+
+  openssl dgst "-$digest" -verify "$CHECKDIR/cert.pub.pem" \
+    -signature "$CHECKDIR/${cert}.sig" "$CHECKDIR/${cert}.tbs" \
+    | grep -q "Verified OK" \
+    || fail_with "openssl dgst did not verify the signature of $cert"
+
+  text=$(openssl x509 -in "$cert" -noout -text)
+  echo "$text" | grep -q "Signature Algorithm: ${alg}" \
+    || fail_with "openssl reports an unexpected signature algorithm in $cert"
+
+  if [ "$ca" = "1" ]; then
+    echo "$text" | grep -q "CA:TRUE" \
+      || fail_with "$cert is not marked CA:TRUE"
+    echo "$text" | grep -q "Certificate Sign" \
+      || fail_with "$cert has no keyCertSign in its keyUsage"
+    openssl verify -CAfile "$cert" "$cert" > /dev/null \
+      || fail_with "openssl verify rejected the self-signed CA $cert"
+  else
+    echo "$text" | grep -q "CA:FALSE" \
+      || fail_with "$cert is not marked CA:FALSE"
+    echo "$text" | grep -q "DNS:localhost" \
+      || fail_with "$cert has no DNS:localhost in its subjectAltName"
+    echo "$text" | grep -q "Server Authentication" \
+      || fail_with "$cert has no serverAuth in its extendedKeyUsage"
+  fi
+}
+
+if [ ! -x "$CERTGEN" ]; then
+  echo "WARNING: certgen is not built (no fpc, or its build failed);"
+  echo "         skipping the self-signed server certificates."
+else
+  gen_selfsigned srv_rsa_pkcs1.key srv_rsa_selfsigned.pem \
+    localhost "localhost,example.com" 0
+  gen_selfsigned srv_rsa_pkcs1.key srv_rsa_selfsigned_ca.pem \
+    "TLS Test Self-Signed RSA CA" "" 1
+  gen_selfsigned srv_ec_p256_sec1.key srv_ec_p256_selfsigned.pem \
+    localhost "localhost,example.com" 0
+  gen_selfsigned srv_ec_p256_sec1.key srv_ec_p256_selfsigned_ca.pem \
+    "TLS Test Self-Signed EC CA" "" 1
+  gen_selfsigned srv_ec_p384_sec1.key srv_ec_p384_selfsigned.pem \
+    localhost "localhost,example.com" 0
+  gen_selfsigned srv_ec_p384_sec1.key srv_ec_p384_selfsigned_ca.pem \
+    "TLS Test Self-Signed EC P-384 CA" "" 1
+
+  verify_selfsigned srv_rsa_selfsigned.pem srv_rsa_pkcs1.key \
+    sha256 sha256WithRSAEncryption 0
+  verify_selfsigned srv_rsa_selfsigned_ca.pem srv_rsa_pkcs1.key \
+    sha256 sha256WithRSAEncryption 1
+  verify_selfsigned srv_ec_p256_selfsigned.pem srv_ec_p256_sec1.key \
+    sha256 ecdsa-with-SHA256 0
+  verify_selfsigned srv_ec_p256_selfsigned_ca.pem srv_ec_p256_sec1.key \
+    sha256 ecdsa-with-SHA256 1
+  verify_selfsigned srv_ec_p384_selfsigned.pem srv_ec_p384_sec1.key \
+    sha384 ecdsa-with-SHA384 0
+  verify_selfsigned srv_ec_p384_selfsigned_ca.pem srv_ec_p384_sec1.key \
+    sha384 ecdsa-with-SHA384 1
+  echo "Self-signed certificates verified by openssl (pubkey, dgst, verify)."
+fi
+
+# ============================================================
 # DER copies (for ASN.1 parser tests)
 # ============================================================
 openssl x509 -in ca_rsa.crt  -outform DER -out ca_rsa.der
@@ -250,6 +429,9 @@ PYEOF
 rm -f leaf_rsa.csr leaf_ec.csr leaf_rsa.ext leaf_ec.ext \
       nonca_rsa.csr nonca_rsa.ext mismatch_rsa.csr mismatch_rsa.ext \
       expired_rsa.csr expired_rsa.ext ca_rsa.srl ca_ec.srl
+# The openssl views of the self-signed certificates (public keys, TBSCertificate
+# bytes, signatures) exist only for the checks above.
+rm -rf "$CHECKDIR"
 
 echo "=== Generated fixtures ==="
-ls -la *.crt *.key *.der
+ls -la *.crt *.key *.der *.pem

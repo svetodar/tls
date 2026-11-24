@@ -8,6 +8,8 @@ unit tls.asn1;
   including multi-byte tag numbers), short/long length, content.
   EXPLICIT/IMPLICIT semantics of context tags differ by caller
   (X.509 layer): the parser returns tag class and number as-is.
+  EncodeDER — serializer; TASN1Node.AddChild and the ASN1_Build* helpers build
+  a node tree for test-side DER generation (docs/tasks/21-server-key-import.md).
   No external dependencies (docs/tasks/09-asn1.md). '}
 
 {$mode objfpc}{$H+}
@@ -21,6 +23,13 @@ uses
 
 type
   EASN1Error = class(Exception);
+
+  {' Typed error for private-key import (tls.privkey, task 21): malformed or
+    truncated PEM/DER, wrong PEM header, unknown algorithm OID, wrong length,
+    an EC scalar outside the curve range, an unsupported or encrypted
+    algorithm. Derived from EASN1Error so a caller may catch either; a parser
+    never returns a partially filled key. '}
+  EKeyImportError = class(EASN1Error);
 
   {' Tag class (first 2 bits of the tag byte). '}
   TASN1TagClass = (tcUniversal, tcApplication, tcContextSpecific, tcPrivate);
@@ -83,6 +92,12 @@ type
     function FirstChild: TASN1Node;
     property Parent: TASN1Node read FParent;
 
+    {' Builder: append a child and take ownership of it; the node becomes
+      constructed. ANode must be a root (Parent = nil), must not be Self, and
+      the node must not already hold primitive Data — otherwise EASN1Error.
+      Freeing this node frees its children. '}
+    procedure AddChild(ANode: TASN1Node);
+
     {' Search '}
     {' Direct children: by class + tag number. '}
     function FindByTag(ATagClass: TASN1TagClass; ATagNumber: LongInt): TASN1Node;
@@ -110,6 +125,44 @@ type
 
   {' DER serializer (for tests/generation): encodes a node to DER. '}
   function EncodeDER(const Node: TASN1Node): TBytes;
+
+  {' DER node builders — assemble a tree and serialize it with EncodeDER.
+    Used by the test certificate generator (docs/tasks/21-server-key-import.md);
+    the library itself never builds DER. Every builder returns a node the caller
+    owns and consumes the child nodes passed to it. '}
+
+  {' SEQUENCE / SET OF of the given children, in the given order. DER SET
+    requires canonical ordering — the caller supplies it. '}
+  function ASN1_BuildSequence(ANodes: array of TASN1Node): TASN1Node;
+  function ASN1_BuildSet(ANodes: array of TASN1Node): TASN1Node;
+
+  {' INTEGER from a non-negative TBN, minimally encoded (X.690 §8.4). '}
+  function ASN1_BuildInteger(const AValue: TBN): TASN1Node;
+  {' INTEGER from a small non-negative number. '}
+  function ASN1_BuildIntegerOf(AValue: LongInt): TASN1Node;
+
+  function ASN1_BuildBoolean(AValue: Boolean): TASN1Node;
+  function ASN1_BuildNULL: TASN1Node;
+
+  {' OBJECT IDENTIFIER from the canonical dotted string "1.2.840.113549..." —
+    the inverse of ReadOID (X.690 §12.5). '}
+  function ASN1_BuildOID(const AOID: string): TASN1Node;
+
+  {' BIT STRING: unused-bits byte (0..7) followed by the bits. '}
+  function ASN1_BuildBitString(const ABytes: TBytes;
+    AUnusedBits: LongInt = 0): TASN1Node;
+  {' OCTET STRING. '}
+  function ASN1_BuildOctetString(const ABytes: TBytes): TASN1Node;
+  {' PrintableString (RFC 5280 printable subset) / UTF8String. '}
+  function ASN1_BuildPrintableString(const S: string): TASN1Node;
+  function ASN1_BuildUTF8String(const S: string): TASN1Node;
+
+  {' UTCTime "YYMMDDHHMMSSZ" in UTC; the year must be 1950..2049 (RFC 5280). '}
+  function ASN1_BuildUTCTime(const ATime: TDateTime): TASN1Node;
+
+  {' EXPLICIT context tag [n]: a constructed context-specific [n] wrapping
+    ANode (ownership of ANode is taken). '}
+  function ASN1_BuildContextTag(AN: LongInt; ANode: TASN1Node): TASN1Node;
 
   {' Helper: INTEGER → TBN (value modulus; DER INTEGER is two's
     complement, leading sign zero byte is accounted for). '}
@@ -182,6 +235,26 @@ begin
   Result := nil;
   if GetChildCount > 0 then
     Result := FChildren[0];
+end;
+
+{ Builder: append a child and take ownership of it. The node becomes
+  constructed, so EncodeDER serializes its children instead of Data. A child
+  must be a root (Parent = nil) and must not be the node itself — a node that
+  is already owned would be freed twice, and a self-child would loop. }
+procedure TASN1Node.AddChild(ANode: TASN1Node);
+begin
+  if ANode = nil then
+    raise EASN1Error.Create('TASN1Node.AddChild: nil child');
+  if ANode = Self then
+    raise EASN1Error.Create('TASN1Node.AddChild: a node cannot be its own child');
+  if ANode.FParent <> nil then
+    raise EASN1Error.Create('TASN1Node.AddChild: child is already owned by another node');
+  if GetLength > 0 then
+    raise EASN1Error.Create('TASN1Node.AddChild: node already holds primitive content');
+  SetLength(FChildren, GetChildCount + 1);
+  FChildren[GetChildCount - 1] := ANode;
+  ANode.FParent := Self;
+  FIsConstructor := True;
 end;
 
 function TASN1Node.FindByTag(ATagClass: TASN1TagClass; ATagNumber: LongInt): TASN1Node;
@@ -505,6 +578,313 @@ begin
   end;
 
   Result := ASN1_BytesConcat(ASN1_BytesConcat(tb, lb), content);
+end;
+
+{--- Builder ---}
+
+{ DER node builders: assemble a tree in memory and serialize it with
+  EncodeDER. Used by the test certificate generator
+  (docs/tasks/21-server-key-import.md) — the library itself never builds DER.
+  Ownership: every builder returns a node the caller must free and consumes
+  (takes ownership of) the child nodes passed to it. }
+
+{ string → bytes (ASCII/UTF-8 bytes as-is). }
+function ASN1_StringToBytes(const S: string): TBytes;
+begin
+  Result := nil;
+  SetLength(Result, Length(S));
+  if Length(S) > 0 then
+    Move(PChar(S)^, Result[0], Length(S));
+end;
+
+{ Universal primitive node with the given content. }
+function ASN1_BuildPrimitive(ATag: TASN1Tag; const AData: TBytes): TASN1Node;
+begin
+  Result := TASN1Node.Create(tcUniversal, Ord(ATag), False);
+  Result.Data := AData;
+end;
+
+{ Constructed universal node holding ANodes as children, in the given order. }
+function ASN1_BuildConstructed(ATagNumber: LongInt;
+  ANodes: array of TASN1Node): TASN1Node;
+var
+  i: LongInt;
+  n: TASN1Node;
+begin
+  n := TASN1Node.Create(tcUniversal, ATagNumber, True);
+  try
+    for i := 0 to High(ANodes) do
+      n.AddChild(ANodes[i]);
+  except
+    { Children already appended are freed with the node; the ones after the
+      failed AddChild stay owned by the caller, which must release them. }
+    n.Free;
+    raise;
+  end;
+  Result := n;
+end;
+
+function ASN1_BuildSequence(ANodes: array of TASN1Node): TASN1Node;
+begin
+  Result := ASN1_BuildConstructed(Ord(atSequence), ANodes);
+end;
+
+function ASN1_BuildSet(ANodes: array of TASN1Node): TASN1Node;
+begin
+  Result := ASN1_BuildConstructed(Ord(atSet), ANodes);
+end;
+
+{ INTEGER from a non-negative TBN, minimally encoded (X.690 §8.4): the leading
+  bit is the sign, so a positive value whose top bit is set gets a leading zero
+  byte; zero is the single byte 0x00. }
+function ASN1_BuildInteger(const AValue: TBN): TASN1Node;
+var
+  d, content: TBytes;
+begin
+  if AValue = nil then
+    raise EASN1Error.Create('ASN1_BuildInteger: nil value');
+  if AValue.IsZero then
+  begin
+    SetLength(content, 1);
+    content[0] := 0;
+  end
+  else
+  begin
+    d := AValue.ToBytes(True);
+    if (d[0] and $80) <> 0 then
+    begin
+      SetLength(content, Length(d) + 1);
+      content[0] := 0;
+      Move(d[0], content[1], Length(d));
+    end
+    else
+    begin
+      SetLength(content, Length(d));
+      Move(d[0], content[0], Length(d));
+    end;
+  end;
+  Result := ASN1_BuildPrimitive(atInteger, content);
+end;
+
+function ASN1_BuildIntegerOf(AValue: LongInt): TASN1Node;
+var
+  v: TBN;
+begin
+  if AValue < 0 then
+    raise EASN1Error.CreateFmt('ASN1_BuildIntegerOf: negative value %d', [AValue]);
+  v := TBN.FromQWord(QWord(AValue));
+  try
+    Result := ASN1_BuildInteger(v);
+  finally
+    v.Free;
+  end;
+end;
+
+function ASN1_BuildBoolean(AValue: Boolean): TASN1Node;
+var
+  d: TBytes;
+begin
+  SetLength(d, 1);
+  if AValue then d[0] := $FF else d[0] := $00;
+  Result := ASN1_BuildPrimitive(atBoolean, d);
+end;
+
+function ASN1_BuildNULL: TASN1Node;
+begin
+  Result := ASN1_BuildPrimitive(atNull, nil);
+end;
+
+{ One base-128 group, most significant group first, high bit set on every
+  group but the last (X.690 §12.5). v = 0 → the single byte 0x00. }
+function ASN1_EncodeBase128(v: Int64): TBytes;
+var
+  groups: array[0..9] of Byte;
+  cnt, i: LongInt;
+begin
+  Result := nil;
+  cnt := 0;
+  while v > 0 do
+  begin
+    groups[cnt] := Byte(v and $7F);
+    v := v shr 7;
+    Inc(cnt);
+  end;
+  if cnt = 0 then
+  begin
+    groups[0] := 0;
+    cnt := 1;
+  end;
+  SetLength(Result, cnt);
+  for i := 0 to cnt - 1 do
+  begin
+    Result[i] := groups[cnt - 1 - i];
+    if i < cnt - 1 then
+      Result[i] := Result[i] or $80;
+  end;
+end;
+
+{ OBJECT IDENTIFIER from the canonical dotted string "1.2.840.113549...", the
+  inverse of ReadOID: the first group is arc1*40+arc2 for arc1 = 0,1 and
+  80+arc2 for arc1 = 2 (X.690 §12.5), the rest are plain base-128 groups. }
+function ASN1_BuildOID(const AOID: string): TASN1Node;
+var
+  parts: array of Int64;
+  cnt, i, digits: LongInt;
+  acc, first: Int64;
+  content, g: TBytes;
+begin
+  cnt := 0;
+  i := 1;
+  while i <= Length(AOID) do
+  begin
+    acc := 0;
+    digits := 0;
+    while (i <= Length(AOID)) and (AOID[i] <> '.') do
+    begin
+      if (AOID[i] < '0') or (AOID[i] > '9') then
+        raise EASN1Error.CreateFmt('ASN1_BuildOID: non-digit at position %d in "%s"',
+          [i, AOID]);
+      if acc > (High(Int64) div 10) then
+        raise EASN1Error.CreateFmt('ASN1_BuildOID: component too large in "%s"', [AOID]);
+      acc := acc * 10 + (Ord(AOID[i]) - Ord('0'));
+      Inc(i);
+      Inc(digits);
+    end;
+    if digits = 0 then
+      raise EASN1Error.CreateFmt('ASN1_BuildOID: empty component at position %d in "%s"',
+        [i, AOID]);
+    SetLength(parts, cnt + 1);
+    parts[cnt] := acc;
+    Inc(cnt);
+    if i <= Length(AOID) then
+    begin
+      Inc(i); { skip the separator }
+      if i > Length(AOID) then
+        raise EASN1Error.CreateFmt('ASN1_BuildOID: trailing separator in "%s"', [AOID]);
+    end;
+  end;
+  if cnt < 2 then
+    raise EASN1Error.CreateFmt('ASN1_BuildOID: "%s" needs at least two components', [AOID]);
+  if parts[0] > 2 then
+    raise EASN1Error.CreateFmt('ASN1_BuildOID: arc %d is not 0, 1 or 2', [parts[0]]);
+  if (parts[0] <> 2) and (parts[1] > 39) then
+    raise EASN1Error.CreateFmt('ASN1_BuildOID: component %d of arc %d must be < 40',
+      [parts[1], parts[0]]);
+  if parts[0] = 2 then
+    first := 80 + parts[1]
+  else
+    first := parts[0] * 40 + parts[1];
+  content := ASN1_EncodeBase128(first);
+  for i := 2 to cnt - 1 do
+  begin
+    g := ASN1_EncodeBase128(parts[i]);
+    content := ASN1_BytesConcat(content, g);
+  end;
+  Result := ASN1_BuildPrimitive(atObjectIdentifier, content);
+end;
+
+{ BIT STRING: content = unused-bits byte (0..7) followed by the bits. }
+function ASN1_BuildBitString(const ABytes: TBytes; AUnusedBits: LongInt): TASN1Node;
+var
+  content: TBytes;
+begin
+  if (AUnusedBits < 0) or (AUnusedBits > 7) then
+    raise EASN1Error.CreateFmt('ASN1_BuildBitString: unused bits %d outside 0..7',
+      [AUnusedBits]);
+  if (AUnusedBits > 0) and (Length(ABytes) = 0) then
+    raise EASN1Error.Create('ASN1_BuildBitString: unused bits without a content byte');
+  SetLength(content, Length(ABytes) + 1);
+  content[0] := Byte(AUnusedBits);
+  if Length(ABytes) > 0 then
+    Move(ABytes[0], content[1], Length(ABytes));
+  Result := ASN1_BuildPrimitive(atBitString, content);
+end;
+
+function ASN1_BuildOctetString(const ABytes: TBytes): TASN1Node;
+begin
+  Result := ASN1_BuildPrimitive(atOctetString, ABytes);
+end;
+
+{ PrintableString — the RFC 5280 printable subset (letters, digits, space and
+  "'()+,-./=?"). Anything else is rejected: a certificate must not smuggle
+  control bytes through a PrintableString. }
+function ASN1_BuildPrintableString(const S: string): TASN1Node;
+var
+  i: LongInt;
+  c: Char;
+begin
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if ((c >= 'A') and (c <= 'Z')) or ((c >= 'a') and (c <= 'z')) or
+       ((c >= '0') and (c <= '9')) or (c = ' ') or
+      (Pos(c, '''()+,-./=?') > 0) then
+      Continue;
+    raise EASN1Error.CreateFmt('ASN1_BuildPrintableString: character "%s" is not printable',
+      [c]);
+  end;
+  Result := ASN1_BuildPrimitive(atPrintableString, ASN1_StringToBytes(S));
+end;
+
+{ UTF8String — the string bytes as-is; control characters are rejected. }
+function ASN1_BuildUTF8String(const S: string): TASN1Node;
+var
+  i: LongInt;
+begin
+  for i := 1 to Length(S) do
+    if (Ord(S[i]) < $20) or (Ord(S[i]) = $7F) then
+      raise EASN1Error.CreateFmt('ASN1_BuildUTF8String: control character at position %d', [i]);
+  Result := ASN1_BuildPrimitive(atUtf8String, ASN1_StringToBytes(S));
+end;
+
+{ UTCTime "YYMMDDHHMMSSZ" in UTC; the year must fall in 1950..2049, the range
+  RFC 5280 reserves for UTCTime (ReadTime decodes YY 00..49 as 20YY and 50..99
+  as 19YY, so a wider year would round-trip to a different date).
+  TDateTime is a float number of days and DecodeTime truncates it, so 16:50:00
+  stored as 0.11574074074074073 would decode to 16:49:59 — the seconds of the
+  day are rounded instead, and a value that is not a whole second is refused. }
+function ASN1_BuildUTCTime(const ATime: TDateTime): TASN1Node;
+var
+  day: Int64;
+  y, mo, d: Word;
+  h, mi, secs: LongInt;
+  total: Double;
+  text: string;
+begin
+  day := Trunc(ATime);
+  total := (ATime - day) * 86400;
+  secs := Round(total);
+  if Abs(total - secs) > 0.0005 then
+    raise EASN1Error.Create('ASN1_BuildUTCTime: sub-second precision is not representable');
+  if secs < 0 then
+    raise EASN1Error.Create('ASN1_BuildUTCTime: negative time of day');
+  if secs = 86400 then
+  begin
+    Inc(day);
+    secs := 0;
+  end;
+  DecodeDate(day, y, mo, d);
+  if (y < 1950) or (y > 2049) then
+    raise EASN1Error.CreateFmt('ASN1_BuildUTCTime: year %d outside 1950..2049', [y]);
+  h := secs div 3600;
+  mi := (secs div 60) mod 60;
+  secs := secs mod 60;
+  text := Format('%.2d%.2d%.2d%.2d%.2d%.2dZ', [y mod 100, mo, d, h, mi, secs]);
+  Result := ASN1_BuildPrimitive(atUTCTime, ASN1_StringToBytes(text));
+end;
+
+{ EXPLICIT context tag [n]: a constructed context-specific [n] wrapping ANode. }
+function ASN1_BuildContextTag(AN: LongInt; ANode: TASN1Node): TASN1Node;
+begin
+  if AN < 0 then
+    raise EASN1Error.CreateFmt('ASN1_BuildContextTag: negative context tag %d', [AN]);
+  Result := TASN1Node.Create(tcContextSpecific, AN, True);
+  try
+    Result.AddChild(ANode);
+  except
+    Result.Free;
+    raise;
+  end;
 end;
 
 {--- Helpers ---}

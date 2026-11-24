@@ -18,6 +18,9 @@ type
   TRSAKey = class
   private
     FN, FE, FD, FP, FQ: TBN;
+    procedure SetD(const AValue: TBN);
+    procedure SetP(const AValue: TBN);
+    procedure SetQ(const AValue: TBN);
   public
     constructor Create;
     destructor Destroy; override;
@@ -25,6 +28,10 @@ type
     class function FromPublic(const AN, AE: TBN): TRSAKey;
     class function FromPublicBytes(const AModulus, AExponent: TBytes;
       ABigEndian: Boolean = True): TRSAKey;
+    {Private key (n, e, d, p, q). All values are cloned; requires p*q = n
+      and d < n. Used by tls.privkey (task 21) to hand a parsed PKCS#1 key
+      to the server. }
+    class function FromPrivate(const AN, AE, AD, AP, AQ: TBN): TRSAKey;
     function PublicEncrypt(const M: TBN): TBN;
     function PrivateDecrypt(const C: TBN): TBN;
     function VerifyPKCS1v15(const Signature: TBN; const Hash: TBytes; const Oid: string): Boolean;
@@ -40,9 +47,12 @@ type
     function SignPSS(const Hash: TBytes; SaltLen: Integer = -1): TBN;
     property N: TBN read FN;
     property E: TBN read FE;
-    property D: TBN read FD;
-    property P: TBN read FP;
-    property Q: TBN read FQ;
+    {D/P/Q are writable: the setter clones AValue and releases the previous
+      value, so the caller keeps ownership of its own TBNs. tls.privkey uses
+      them to fill a key incrementally. }
+    property D: TBN read FD write SetD;
+    property P: TBN read FP write SetP;
+    property Q: TBN read FQ write SetQ;
   end;
 
 function IsPrime(const N: TBN; Rounds: Integer = 20): Boolean;
@@ -172,15 +182,22 @@ var
   digestInfo: TBytes;
   em: TBytes;
   psLen: LongInt;
-  i: LongInt;
+  i, algLen, innerLen: LongInt;
 begin
   oidBytes := OidToDerBytes(Oid);
-  SetLength(digestInfo, 2 + (2 + 2 + Length(oidBytes) + 2) + (2 + Length(Digest)));
+  { DigestInfo: a SEQUENCE holding an AlgorithmIdentifier SEQUENCE (OID plus
+    NULL) and an OCTET STRING digest. Every length field is the TLV total of
+    the element it describes, so the encoding is byte-identical with what
+    openssl writes — a PKCS#1 v1.5 signature built here must be accepted by an
+    external verifier (tests/test_privkey.pas compares the two). }
+  algLen := 2 + Length(oidBytes) + 2;   { OID TLV + NULL TLV }
+  innerLen := 2 + algLen;               { AlgorithmIdentifier TLV }
+  SetLength(digestInfo, 2 + innerLen + 2 + Length(Digest));
   digestInfo[0] := $30;
-  digestInfo[1] := Byte(2 + 2 + Length(oidBytes) + 2 + 2 + Length(Digest));
+  digestInfo[1] := Byte(innerLen + 2 + Length(Digest));
   i := 2;
   digestInfo[i] := $30;
-  digestInfo[i+1] := Byte(2 + 2 + Length(oidBytes) + 2);
+  digestInfo[i+1] := Byte(algLen);
   i := i + 2;
   digestInfo[i] := $06;
   digestInfo[i+1] := Byte(Length(oidBytes));
@@ -629,6 +646,61 @@ begin
   end;
 end;
 
+class function TRSAKey.FromPrivate(const AN, AE, AD, AP, AQ: TBN): TRSAKey;
+var
+  Prod: TBN;
+begin
+  if (AN = nil) or (AE = nil) or (AD = nil) or (AP = nil) or (AQ = nil) then
+    raise Exception.Create('RSA FromPrivate: nil key component');
+  if AN.IsZero or AE.IsZero or AD.IsZero or AP.IsZero or AQ.IsZero then
+    raise Exception.Create('RSA FromPrivate: zero key component');
+  { The private part must belong to this modulus: p*q = n and d < n.
+    Reject loudly instead of returning a half-valid key. }
+  Prod := AP.Mul(AQ);
+  try
+    if not Prod.Equal(AN) then
+      raise Exception.Create('RSA FromPrivate: p*q <> n');
+  finally
+    Prod.Free;
+  end;
+  if AD.Compare(AN) >= 0 then
+    raise Exception.Create('RSA FromPrivate: private exponent >= modulus');
+  Result := TRSAKey.Create;
+  Result.FN := AN.Clone;
+  Result.FE := AE.Clone;
+  Result.FD := AD.Clone;
+  Result.FP := AP.Clone;
+  Result.FQ := AQ.Clone;
+end;
+
+procedure TRSAKey.SetD(const AValue: TBN);
+begin
+  if (AValue = nil) or AValue.IsZero then
+    raise Exception.Create('RSA SetD: nil or zero private exponent');
+  if FD <> nil then
+    FD.Free;
+  FD := AValue.Clone;
+end;
+
+procedure TRSAKey.SetP(const AValue: TBN);
+begin
+  if (AValue = nil) or AValue.IsZero then
+    raise Exception.Create('RSA SetP: nil or zero prime p');
+  if FP <> nil then
+    FP.Free;
+  FP := AValue.Clone;
+end;
+
+procedure TRSAKey.SetQ(const AValue: TBN);
+begin
+  if (AValue = nil) or AValue.IsZero then
+    raise Exception.Create('RSA SetQ: nil or zero prime q');
+  if FQ <> nil then
+    FQ.Free;
+  FQ := AValue.Clone;
+end;
+
+
 
 function TRSAKey.PublicEncrypt(const M: TBN): TBN;
 begin
@@ -651,17 +723,21 @@ var
 begin
   modLen := (FN.BitLength + 7) div 8;
   m := Signature.ModPow(FE, FN);
-  digest := PKCS1v15Decode(m, Oid, modLen);
-  if digest = nil then
-  begin
-    Result := False;
-    Exit;
+  try
+    digest := PKCS1v15Decode(m, Oid, modLen);
+    if digest = nil then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Result := (Length(digest) = Length(Hash));
+    if Result then
+      for i := 0 to Length(Hash) - 1 do
+        if digest[i] <> Hash[i] then
+          Result := False;
+  finally
+    m.Free;
   end;
-  Result := (Length(digest) = Length(Hash));
-  if Result then
-    for i := 0 to Length(Hash) - 1 do
-      if digest[i] <> Hash[i] then
-        Result := False;
 end;
 
 function TRSAKey.VerifyPSS(const Signature: TBN; const Hash: TBytes; SaltLen: Integer = -1): Boolean;
@@ -669,7 +745,11 @@ var
   m: TBN;
 begin
   m := Signature.ModPow(FE, FN);
-  Result := PSSVerify(m, Hash, '1.2.840.113549.1.1.11', SaltLen, FN.BitLength);
+  try
+    Result := PSSVerify(m, Hash, '1.2.840.113549.1.1.11', SaltLen, FN.BitLength);
+  finally
+    m.Free;
+  end;
 end;
 
 function TRSAKey.EncryptPKCS1v15(const AMessage: TBytes): TBN;

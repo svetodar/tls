@@ -3,7 +3,9 @@ unit test_asn1;
 
 { Tests for DER/ASN.1 parser (tls.asn1): ParseDER, EncodeDER, ReadOID,
   ReadTime, ReadInteger, edge cases (truncation, indefinite length,
-  multi-byte tags, empty structures, recursion). }
+  multi-byte tags, empty structures, recursion), and the DER node builder
+  (TASN1Node.AddChild, ASN1_Build*) against the published DER vectors in
+  tests/fixtures. }
 
 {$mode objfpc}{$H+}
 
@@ -41,6 +43,18 @@ type
     procedure TestEncodePrimitives;
     procedure TestEncodeLongLength;
     procedure TestEncodeMultiByteTag;
+    procedure TestBuildIntegerMatchesVectors;
+    procedure TestBuildOIDMatchesVectors;
+    procedure TestBuildBitStringMatchesVector;
+    procedure TestBuildUTCTimeMatchesVector;
+    procedure TestBuildSequenceMatchesVectors;
+    procedure TestBuildContextTagMatchesVector;
+    procedure TestBuildStringsMatchVectors;
+    procedure TestBuildNestedRoundTrip;
+    procedure TestAddChildOwnership;
+    procedure TestAddChildRejectsBadOwnership;
+    procedure TestBuildRejectsBadInput;
+    procedure TestBuildNoLeak;
     procedure TestReadOID;
     procedure TestReadOIDError;
     procedure TestReadUTCTime;
@@ -1074,6 +1088,484 @@ begin
   end;
 end;
 
+{--- Builder helpers ---}
+
+{ string → bytes (ASCII/UTF-8 as-is). }
+function BytesOfText(const S: string): TBytes;
+var
+  i: LongInt;
+begin
+  Result := nil;
+  SetLength(Result, Length(S));
+  for i := 1 to Length(S) do
+    Result[i - 1] := Ord(S[i]);
+end;
+
+{ Serialize a built node and compare it with a published DER vector; the node
+  is consumed (freed here). Asserting is left to the test method, since the
+  assertion helpers are TTestCase methods. }
+function EncodeMatchesVector(Built: TASN1Node; const Vector: TBytes): Boolean;
+var
+  enc: TBytes;
+begin
+  Result := False;
+  try
+    enc := EncodeDER(Built);
+    Result := BytesEqual(Vector, enc);
+  finally
+    Built.Free;
+  end;
+end;
+
+{ Builders that must refuse bad input: each returns True when the call raised
+  EASN1Error and nothing was handed back. }
+function TryBuildInteger(v: TBN): Boolean;
+var
+  n: TASN1Node;
+begin
+  Result := False;
+  try
+    n := ASN1_BuildInteger(v);
+    n.Free;
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+function TryBuildIntegerOf(v: LongInt): Boolean;
+var
+  n: TASN1Node;
+begin
+  Result := False;
+  try
+    n := ASN1_BuildIntegerOf(v);
+    n.Free;
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+function TryBuildOID(const oid: string): Boolean;
+var
+  n: TASN1Node;
+begin
+  Result := False;
+  try
+    n := ASN1_BuildOID(oid);
+    n.Free;
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+function TryBuildBitString(const b: TBytes; unused: LongInt): Boolean;
+var
+  n: TASN1Node;
+begin
+  Result := False;
+  try
+    n := ASN1_BuildBitString(b, unused);
+    n.Free;
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+function TryBuildStringText(kind: TASN1Tag; const s: string): Boolean;
+var
+  n: TASN1Node;
+begin
+  Result := False;
+  try
+    if kind = atPrintableString then
+      n := ASN1_BuildPrintableString(s)
+    else
+      n := ASN1_BuildUTF8String(s);
+    n.Free;
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+{ The wrapped node is ours again after a refusal, so it is freed here. }
+function TryBuildContextTag(n: LongInt): Boolean;
+var
+  wrapper, inner: TASN1Node;
+begin
+  Result := False;
+  inner := ASN1_BuildIntegerOf(1);
+  try
+    wrapper := ASN1_BuildContextTag(n, inner);
+    wrapper.Free;
+  except
+    on E: EASN1Error do
+    begin
+      inner.Free;
+      Result := True;
+    end;
+  end;
+end;
+
+function TryBuildUTCTime(t: TDateTime): Boolean;
+var
+  n: TASN1Node;
+begin
+  Result := False;
+  try
+    n := ASN1_BuildUTCTime(t);
+    n.Free;
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+{ AddChild refusal. The caller decides what happens to the rejected child: it
+  stays owned by whoever passed it in. }
+function TryAddChild(parent, child: TASN1Node): Boolean;
+begin
+  Result := False;
+  try
+    parent.AddChild(child);
+  except
+    on E: EASN1Error do
+      Result := True;
+  end;
+end;
+
+{$ifdef TLS_HEAPTRACE}
+{ Bytes currently held by the heap (see tests/test_certverify.pas: heaptrc's
+  DumpHeap walks freed blocks and faults on FPC 3.2.2, the heap status is a
+  counter and is safe to read). }
+function HeapUsedBytes: PtrUInt;
+var
+  status: TFPCHeapStatus;
+begin
+  status := GetFPCHeapStatus;
+  Result := status.CurrHeapUsed;
+end;
+{$endif TLS_HEAPTRACE}
+
+{ A nested tree exercising every builder, for the ownership and leak checks. }
+function BuildSampleTree: TASN1Node;
+begin
+  Result := ASN1_BuildSequence([
+    ASN1_BuildIntegerOf(2),
+    ASN1_BuildOID('1.2.840.113549.1.1.1'),
+    ASN1_BuildNULL,
+    ASN1_BuildContextTag(0, ASN1_BuildPrintableString('Test String')),
+    ASN1_BuildBitString(BytesOfText('hello'), 2)
+  ]);
+end;
+
+{--- Builder: published DER vectors ---}
+
+{ INTEGER encodings from tests/fixtures (X.690 §8.4 minimal encoding: the
+  leading sign bit forces a leading zero byte, zero is a single 0x00). }
+procedure TASN1Tests.TestBuildIntegerMatchesVectors;
+var
+  hex: string;
+  i: LongInt;
+  v: TBN;
+  node: TASN1Node;
+  vec, expect: TBytes;
+begin
+  AssertTrue('INTEGER 0',
+    EncodeMatchesVector(ASN1_BuildIntegerOf(0), LoadFixture('der_int_zero.der')));
+  AssertTrue('INTEGER 127 (top bit clear)',
+    EncodeMatchesVector(ASN1_BuildIntegerOf(127), LoadFixture('der_int_127.der')));
+  AssertTrue('INTEGER 128 (leading zero byte)',
+    EncodeMatchesVector(ASN1_BuildIntegerOf(128), LoadFixture('der_int_128.der')));
+  AssertTrue('INTEGER 256',
+    EncodeMatchesVector(ASN1_BuildIntegerOf(256), LoadFixture('der_int_256.der')));
+
+  hex := '';
+  for i := 1 to 128 do
+    hex := hex + '01';
+  v := TBN.FromHex(hex);
+  try
+    AssertTrue('INTEGER 128 bytes (long length form)',
+      EncodeMatchesVector(ASN1_BuildInteger(v), LoadFixture('der_int_long.der')));
+  finally
+    v.Free;
+  end;
+
+  { The vector parses back to the same magnitude: ReadInteger returns the
+    modulus, so the INTEGER content bytes (tag and length excluded) are it. }
+  vec := LoadFixture('der_int_long.der');
+  SetLength(expect, Length(vec) - 3);
+  Move(vec[3], expect[0], Length(expect));
+  node := ParseDER(vec);
+  try
+    v := ReadInteger(node);
+    try
+      AssertTrue('parsed value bytes', BytesEqual(expect, v.ToBytes(True)));
+    finally
+      v.Free;
+    end;
+  finally
+    node.Free;
+  end;
+end;
+
+{ OBJECT IDENTIFIER encodings from tests/fixtures (X.690 §12.5). }
+procedure TASN1Tests.TestBuildOIDMatchesVectors;
+var
+  node: TASN1Node;
+  oid: string;
+begin
+  AssertTrue('OID 1.2.840',
+    EncodeMatchesVector(ASN1_BuildOID('1.2.840'), LoadFixture('der_oid_1_2_840.der')));
+  AssertTrue('OID 1.2.3.4.1',
+    EncodeMatchesVector(ASN1_BuildOID('1.2.3.4.1'), LoadFixture('der_oid_1_2_3_4_1.der')));
+  AssertTrue('OID 1.2.840.113549.1.1.15',
+    EncodeMatchesVector(ASN1_BuildOID('1.2.840.113549.1.1.15'),
+      LoadFixture('der_oid_sha256_rsa.der')));
+
+  node := ParseDER(LoadFixture('der_oid_sha256_rsa.der'));
+  try
+    oid := ReadOID(node);
+    AssertEquals('decoded OID', '1.2.840.113549.1.1.15', oid);
+    AssertTrue('OID round-trip',
+      EncodeMatchesVector(ASN1_BuildOID(oid), LoadFixture('der_oid_sha256_rsa.der')));
+  finally
+    node.Free;
+  end;
+end;
+
+procedure TASN1Tests.TestBuildBitStringMatchesVector;
+var
+  node: TASN1Node;
+  d: TBytes;
+  bits: TBytes;
+begin
+  AssertTrue('BIT STRING, 1 unused bit',
+    EncodeMatchesVector(ASN1_BuildBitString(BytesOfText('Z'), 1),
+      LoadFixture('der_bitstring.der')));
+
+  node := ParseDER(LoadFixture('der_bitstring.der'));
+  try
+    d := node.Data;
+    AssertEquals('unused bits byte', 1, Integer(d[0]));
+    SetLength(bits, Length(d) - 1);
+    Move(d[1], bits[0], Length(bits));
+    AssertTrue('BIT STRING round-trip',
+      EncodeMatchesVector(ASN1_BuildBitString(bits, Integer(d[0])),
+        LoadFixture('der_bitstring.der')));
+  finally
+    node.Free;
+  end;
+end;
+
+{ UTCTime vector "201212201650Z" = 2020-12-12 20:16:50 UTC. }
+procedure TASN1Tests.TestBuildUTCTimeMatchesVector;
+var
+  node: TASN1Node;
+  t: TDateTime;
+begin
+  AssertTrue('UTCTime built from a civil date',
+    EncodeMatchesVector(ASN1_BuildUTCTime(EncodeDate(2020, 12, 12) +
+      EncodeTime(20, 16, 50, 0)), LoadFixture('der_utctime.der')));
+
+  node := ParseDER(LoadFixture('der_utctime.der'));
+  try
+    t := ReadTime(node);
+    AssertEquals('decoded time', '2020-12-12 20:16:50',
+      FormatDateTime('yyyy-mm-dd hh:nn:ss', t));
+    AssertTrue('UTCTime round-trip',
+      EncodeMatchesVector(ASN1_BuildUTCTime(t), LoadFixture('der_utctime.der')));
+  finally
+    node.Free;
+  end;
+end;
+
+procedure TASN1Tests.TestBuildSequenceMatchesVectors;
+begin
+  AssertTrue('SEQUENCE',
+    EncodeMatchesVector(ASN1_BuildSequence([ASN1_BuildIntegerOf(1),
+      ASN1_BuildIntegerOf(2)]), LoadFixture('der_seq_two_ints.der')));
+  AssertTrue('empty SEQUENCE',
+    EncodeMatchesVector(ASN1_BuildSequence([]), LoadFixture('der_seq_empty.der')));
+  AssertTrue('SET OF',
+    EncodeMatchesVector(ASN1_BuildSet([ASN1_BuildIntegerOf(1),
+      ASN1_BuildIntegerOf(2)]), LoadFixture('der_set_two_ints.der')));
+end;
+
+procedure TASN1Tests.TestBuildContextTagMatchesVector;
+begin
+  AssertTrue('EXPLICIT context tag [0]',
+    EncodeMatchesVector(ASN1_BuildContextTag(0, ASN1_BuildIntegerOf(1)),
+      LoadFixture('der_ctx0_constructed.der')));
+  AssertTrue('EXPLICIT context tag [1]',
+    EncodeMatchesVector(ASN1_BuildContextTag(1, ASN1_BuildIntegerOf(1)),
+      BytesOfText(#$A1#$03#$02#$01#$01)));
+end;
+
+procedure TASN1Tests.TestBuildStringsMatchVectors;
+begin
+  AssertTrue('BOOLEAN TRUE',
+    EncodeMatchesVector(ASN1_BuildBoolean(True), LoadFixture('der_bool_true.der')));
+  AssertTrue('BOOLEAN FALSE',
+    EncodeMatchesVector(ASN1_BuildBoolean(False), LoadFixture('der_bool_false.der')));
+  AssertTrue('NULL',
+    EncodeMatchesVector(ASN1_BuildNULL, LoadFixture('der_null.der')));
+  AssertTrue('OCTET STRING',
+    EncodeMatchesVector(ASN1_BuildOctetString(BytesOfText('hello')),
+      LoadFixture('der_octet_hello.der')));
+  AssertTrue('PrintableString',
+    EncodeMatchesVector(ASN1_BuildPrintableString('Test String'),
+      LoadFixture('der_printable.der')));
+  AssertTrue('UTF8String',
+    EncodeMatchesVector(ASN1_BuildUTF8String('héllo'), LoadFixture('der_utf8.der')));
+end;
+
+{ A built structure parses back through ParseDER with the same shape. }
+procedure TASN1Tests.TestBuildNestedRoundTrip;
+var
+  spki, node, alg: TASN1Node;
+  enc: TBytes;
+begin
+  spki := ASN1_BuildSequence([
+    ASN1_BuildSequence([ASN1_BuildOID('1.2.840.113549.1.1.1'), ASN1_BuildNULL]),
+    ASN1_BuildBitString(BytesOfText('abcd'), 0)
+  ]);
+  try
+    enc := EncodeDER(spki);
+    node := ParseDER(enc);
+    try
+      AssertEquals('outer tag', Integer(atSequence), Integer(node.Tag));
+      AssertEquals('outer children', 2, node.ChildCount);
+      alg := node.ChildAt(0);
+      AssertEquals('alg children', 2, alg.ChildCount);
+      AssertEquals('alg OID', '1.2.840.113549.1.1.1', ReadOID(alg.ChildAt(0)));
+      AssertEquals('alg parameters', Integer(atNull), Integer(alg.ChildAt(1).Tag));
+      AssertEquals('bit string length', 5, node.ChildAt(1).DataLength);
+      AssertEquals('unused bits', 0, Integer(node.ChildAt(1).Data[0]));
+    finally
+      node.Free;
+    end;
+  finally
+    spki.Free;
+  end;
+end;
+
+{--- Builder: ownership ---}
+
+procedure TASN1Tests.TestAddChildOwnership;
+var
+  seq, inner, a, b, wrapped: TASN1Node;
+begin
+  seq := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+  a := ASN1_BuildIntegerOf(1);
+  b := ASN1_BuildIntegerOf(2);
+  seq.AddChild(a);
+  seq.AddChild(b);
+  AssertEquals('children', 2, seq.ChildCount);
+  AssertEquals('made constructed', 1, Ord(seq.IsConstructor));
+  AssertTrue('parent set', a.Parent = seq);
+  AssertTrue('child stored', seq.ChildAt(0) = a);
+
+  inner := ASN1_BuildContextTag(0, ASN1_BuildIntegerOf(3));
+  seq.AddChild(inner);
+  AssertEquals('children after nesting', 3, seq.ChildCount);
+  AssertTrue('nested parent', inner.Parent = seq);
+  wrapped := inner.FirstChild;
+  AssertTrue('wrapped parent', wrapped.Parent = inner);
+  AssertEquals('wrapped tag', Integer(atInteger), Integer(wrapped.Tag));
+
+  { Freeing the root frees the whole tree; a, b, inner and wrapped are gone. }
+  seq.Free;
+end;
+
+procedure TASN1Tests.TestAddChildRejectsBadOwnership;
+var
+  seq, other, child, prim, rejected: TASN1Node;
+begin
+  seq := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+  child := ASN1_BuildIntegerOf(1);
+  prim := ASN1_BuildOctetString(BytesOfText('x'));
+  rejected := ASN1_BuildIntegerOf(2);
+  try
+    AssertTrue('nil child rejected', TryAddChild(seq, nil));
+    AssertTrue('self child rejected', TryAddChild(seq, seq));
+    { A node holding primitive content must not gain children: EncodeDER would
+      silently drop its Data. }
+    AssertTrue('primitive content rejected', TryAddChild(prim, rejected));
+    rejected.Free; { refused, so it is still ours }
+
+    seq.AddChild(child);
+    AssertTrue('already owned child rejected', TryAddChild(seq, child));
+    other := TASN1Node.Create(tcUniversal, Ord(atSet), True);
+    try
+      AssertTrue('already owned child rejected by another parent',
+        TryAddChild(other, child));
+    finally
+      other.Free; { nothing was appended, so it holds no child }
+    end;
+  finally
+    seq.Free; { frees child }
+    prim.Free;
+  end;
+end;
+
+{--- Builder: malformed input ---}
+
+procedure TASN1Tests.TestBuildRejectsBadInput;
+begin
+  AssertTrue('nil TBN rejected', TryBuildInteger(nil));
+  AssertTrue('negative integer rejected', TryBuildIntegerOf(-1));
+  AssertTrue('empty OID rejected', TryBuildOID(''));
+  AssertTrue('single-component OID rejected', TryBuildOID('1'));
+  AssertTrue('trailing dot rejected', TryBuildOID('1.2.'));
+  AssertTrue('non-digit OID component rejected', TryBuildOID('1.2.x'));
+  AssertTrue('arc 3 rejected', TryBuildOID('3.1'));
+  AssertTrue('component >= 40 in arc 1 rejected', TryBuildOID('1.40'));
+  AssertTrue('unused bits 8 rejected', TryBuildBitString(BytesOfText('ab'), 8));
+  AssertTrue('negative unused bits rejected', TryBuildBitString(BytesOfText('ab'), -1));
+  AssertTrue('unused bits without content rejected', TryBuildBitString(nil, 1));
+  AssertTrue('control character in PrintableString rejected',
+    TryBuildStringText(atPrintableString, 'a'#13));
+  AssertTrue('"@" is not PrintableString', TryBuildStringText(atPrintableString, 'a@b'));
+  AssertTrue('control character in UTF8String rejected',
+    TryBuildStringText(atUtf8String, 'a'#0));
+  AssertTrue('negative context tag rejected', TryBuildContextTag(-1));
+  AssertTrue('UTCTime year 2100 rejected', TryBuildUTCTime(EncodeDate(2100, 1, 1)));
+  AssertTrue('UTCTime year 1949 rejected', TryBuildUTCTime(EncodeDate(1949, 1, 1)));
+  AssertTrue('UTCTime sub-second precision rejected',
+    TryBuildUTCTime(EncodeDate(2020, 1, 1) + EncodeTime(0, 0, 0, 1)));
+end;
+
+{--- Builder: ownership frees the tree (make leaktest) ---}
+
+procedure TASN1Tests.TestBuildNoLeak;
+{$ifdef TLS_HEAPTRACE}
+var
+  i: LongInt;
+  before, after: PtrUInt;
+{$endif}
+begin
+{$ifdef TLS_HEAPTRACE}
+  { Build and free the same tree repeatedly: a node left behind keeps its
+    children and their content bytes, so growth shows up. A warm-up pass runs
+    first so one-time allocations happen before the baseline. }
+  BuildSampleTree.Free;
+
+  before := HeapUsedBytes;
+  for i := 1 to 4 do
+    BuildSampleTree.Free;
+  after := HeapUsedBytes;
+
+  AssertTrue('building and freeing a tree leaves the heap neutral',
+    Int64(after) - Int64(before) < 1024);
+{$else}
+  { No heap tracing: this check runs under `make leaktest`. }
+{$endif}
+end;
 initialization
   RegisterTest(TASN1Tests);
 

@@ -1,6 +1,8 @@
 # task 21 — private-key import for the server (stage S1)
 
-Status: planned. Layer 1/2. Dependencies: 06 (RSA), 07 (EC), 09 (ASN.1),
+Status: implemented (Linux x86_64, FPC 3.2.2); the acceptance run (`make test`,
+`make leaktest`, `make check-no-openssl`, `make fixtures`) is recorded in
+`docs/progress.md`. Layer 1/2. Dependencies: 06 (RSA), 07 (EC), 09 (ASN.1),
 10 (X.509/OIDs). Milestone H, stage S1 of `docs/plan-server.md`.
 
 ## Goal

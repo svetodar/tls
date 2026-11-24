@@ -18,6 +18,7 @@ uses
   test_asn1,
   test_x509,
   test_certverify,
+  test_privkey,
   test_tls12,
   test_tls13,
   test_tls12_e2e,

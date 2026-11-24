@@ -16,12 +16,19 @@ unit e2e_support;
   fixtures; only the e2e tests, which need live key material, switch to the
   generated PKI.
 
+  Also here: a self-signed X.509 certificate built with the DER builder of
+  tls.asn1 and signed with a key imported through tls.privkey
+  (BuildSelfSignedCertificate, task 21). It needs no openssl at all, so a
+  server certificate can be produced from a key the library already holds —
+  the same certificate the interop tests serve and the fixtures generator
+  writes. It is a test helper, not library API.
+
   Also here: a bounded TCP connect. A hand-rolled retry loop over a blocking
   connect() can wait for the full SYN retransmission timeout on every attempt
   (tens of seconds on Windows), which is how a dead s_server used to hang the
   whole run instead of failing.
 
-  Everything here requires the openssl CLI; callers skip the test when
+  Everything else here requires the openssl CLI; callers skip the test when
   OpenSSLAvailable returns False. A present but *failing* openssl raises, so a
   broken setup is never silently reported as a pass. }
 
@@ -30,7 +37,8 @@ unit e2e_support;
 interface
 
 uses
-  SysUtils, Classes, Process, ssockets, Sockets;
+  SysUtils, Classes, Process, ssockets, Sockets,
+  tls.ec, tls.rsa, tls.privkey;
 
 type
   TE2EKeyKind = (ekRSA, ekEC);
@@ -58,6 +66,55 @@ type
     property CertPath: string read FCertPath;
     property KeyPath: string read FKeyPath;
   end;
+
+  { Specification of a self-signed certificate for BuildSelfSignedCertificate.
+    The certificate is v3 and self-signed — the issuer name equals the subject
+    name — so its signature verifies with the public key it publishes itself.
+    A CA:TRUE one is a root tls.certstore.VerifyChain accepts and a client can
+    be told to trust; a CA:FALSE one is a TLS server certificate whose own key
+    verifies its signature. '}
+  TCertSpec = record
+    { Subject and issuer commonName; non-empty and printable (RFC 5280 §4.1). '}
+    SubjectCN: string;
+    { Comma separated DNS names for subjectAltName; '' leaves the extension
+      out. A TLS client matches these before the CN. '}
+    ServerNames: string;
+    { Validity window in UTC. UTCTime cannot express a year outside 1950..2049
+      (RFC 5280 §4.1.2.4.2), so both ends must stay inside that range. '}
+    NotBefore, NotAfter: TDateTime;
+    { True: basicConstraints CA:TRUE with keyCertSign+cRLSign and no EKU — a
+      certificate a client can use as a trust anchor. False: CA:FALSE with
+      digitalSignature (plus keyEncipherment for an RSA key, which TLS 1.2 RSA
+      key exchange needs) and EKU serverAuth — a TLS server certificate. '}
+    IsCA: Boolean;
+    { Big-endian serial number; empty gives a fresh random positive one. '}
+    Serial: TBytes;
+  end;
+
+{ A spec with the usual validity window: one day ago to one year ahead, both
+  in UTC. The day of slack on notBefore keeps the certificate valid for a
+  client whose clock is in another timezone — the library reads certificate
+  times as UTC and compares them with a local clock. }
+function MakeCertSpec(const ASubjectCN, AServerNames: string;
+  AIsCA: Boolean): TCertSpec;
+
+{ Builds a self-signed X.509 v3 certificate for AKey: RSA is signed with
+  sha256WithRSAEncryption (PKCS#1 v1.5), EC with ecdsa-with-SHA256/SHA-384 as
+  the curve selects. The DER tree is assembled with the builders of tls.asn1
+  and the TBSCertificate is signed over exactly its own DER bytes, so the
+  result parses with tls.x509.ParseCertificate and its signature verifies with
+  tls.certstore.VerifySignature against the certificate's own public key. The
+  returned bytes are the DER of the whole Certificate; the caller owns them.
+  Errors — Exception: a nil key, a key without a public part, an empty or
+  non-printable CN, a reversed or out-of-range validity window. }
+function BuildSelfSignedCertificate(const AKey: TRSAKey;
+  const ASpec: TCertSpec): TBytes; overload;
+function BuildSelfSignedCertificate(const AKey: TECPrivateKey;
+  const ASpec: TCertSpec): TBytes; overload;
+
+{ PEM certificate block for certificate DER: 64-character lines, CRLF endings,
+  the shape openssl s_server reads and tls.certstore.LoadPEM parses. }
+function CertificatePEM(const ADER: TBytes): RawByteString;
 
 { True when the openssl CLI can be executed at all. }
 function OpenSSLAvailable: Boolean;
@@ -106,7 +163,8 @@ function StartServerAndConnect(const ACertPath, AKeyPath: string;
 implementation
 
 uses
-  tls.rand;
+  DateUtils,
+  tls.rand, tls.bn, tls.asn1, tls.sha2;
 
 const
   { Upper bound for one connect() attempt. Must be a whole number of seconds:
@@ -567,6 +625,625 @@ begin
     RemoveDir(FDir);
   end;
   inherited Destroy;
+end;
+
+{ --- Self-signed certificate generation ------------------------------------ }
+
+const
+  { OIDs the generator writes into the certificate. }
+  CertOIDCommonName = '2.5.4.3';
+  CertOIDRSAEncryption = '1.2.840.113549.1.1.1';    { rsaEncryption }
+  CertOIDECPublicKey = '1.2.840.10045.2.1';         { id-ecPublicKey }
+  CertOIDSHA256WithRSA = '1.2.840.113549.1.1.11';   { sha256WithRSAEncryption }
+  CertOIDECDSASHA256 = '1.2.840.10045.4.3.2';       { ecdsa-with-SHA256 }
+  CertOIDECDSASHA384 = '1.2.840.10045.4.3.3';       { ecdsa-with-SHA384 }
+  CertOIDP256 = '1.2.840.10045.3.1.7';              { prime256v1 }
+  CertOIDP384 = '1.3.132.0.34';                     { secp384r1 }
+  { The digest OID inside a PKCS#1 v1.5 DigestInfo: the plain SHA-256 hash OID,
+    which is what openssl writes in a certificate signature. The
+    *WithRSAEncryption OID belongs to the AlgorithmIdentifier only. }
+  CertOIDSHA256Digest = '2.16.840.1.101.3.4.2.1';
+  CertOIDBasicConstraints = '2.5.29.19';
+  CertOIDKeyUsage = '2.5.29.15';
+  CertOIDExtendedKeyUsage = '2.5.29.37';
+  CertOIDSubjectAltName = '2.5.29.17';
+  CertOIDSubjectKeyIdentifier = '2.5.29.14';
+  CertOIDAuthorityKeyIdentifier = '2.5.29.35';
+  CertOIDServerAuth = '1.3.6.1.5.5.7.3.1';
+
+  { Serial length of a generated certificate, and the length of a key
+    identifier. RFC 5280 §4.2.1.2 leaves the hash of the identifier free, so
+    SHA-256 truncated to the 20 bytes a SHA-1 identifier has is used: the
+    library has no SHA-1 and compares identifiers by value only. }
+  CertSerialBytes = 16;
+  CertKeyIdBytes = 20;
+
+  { KeyUsage bit positions, numbered from the most significant bit of the
+    first octet as RFC 5280 §4.2.1.3 numbers them: digitalSignature 0,
+    keyEncipherment 2, keyCertSign 5, cRLSign 6. }
+  KU_DIGITAL_SIGNATURE = 0;
+  KU_KEY_ENCRYPTION = 2;
+  KU_KEY_CERT_SIGN = 5;
+  KU_CRL_SIGN = 6;
+
+  PEMCertHeader = '-----BEGIN CERTIFICATE-----';
+  PEMCertFooter = '-----END CERTIFICATE-----';
+  PEMCertLineChars = 64;
+
+type
+  { Named dynamic string array: a builder needs to pass the name list through
+     a variable, and an anonymous `array of string` cannot be a variable type. }
+  TCertNames = array of string;
+
+{ Current time as UTC: DateTimeToUnix turns the local clock into epoch seconds
+  and UnixToDateTime reads them back as a UTC TDateTime, which is what
+  ASN1_BuildUTCTime expects. FPC 3.2.2 has no GetUTCDateTime. }
+function NowUTC: TDateTime;
+begin
+  Result := UnixToDateTime(DateTimeToUnix(Now, False));
+end;
+
+{ RFC 4648 §4 base64 with padding. The library only decodes base64 (the
+  decoders of tls.certstore and tls.privkey are private to their units), so the
+  generator carries its own encoder. }
+function Base64EncodeBytes(const AData: TBytes): string;
+const
+  Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+var
+  i, n: LongInt;
+  b0, b1, b2: Byte;
+begin
+  Result := '';
+  n := Length(AData);
+  i := 0;
+  while i + 2 < n do
+  begin
+    b0 := AData[i];
+    b1 := AData[i + 1];
+    b2 := AData[i + 2];
+    Result := Result + Alphabet[(b0 shr 2) + 1] +
+      Alphabet[(((b0 and $03) shl 4) or (b1 shr 4)) + 1] +
+      Alphabet[(((b1 and $0F) shl 2) or (b2 shr 6)) + 1] +
+      Alphabet[(b2 and $3F) + 1];
+    Inc(i, 3);
+  end;
+  case n - i of
+    1:
+      begin
+        b0 := AData[i];
+        Result := Result + Alphabet[(b0 shr 2) + 1] +
+          Alphabet[((b0 and $03) shl 4) + 1] + '==';
+      end;
+    2:
+      begin
+        b0 := AData[i];
+        b1 := AData[i + 1];
+        Result := Result + Alphabet[(b0 shr 2) + 1] +
+          Alphabet[(((b0 and $03) shl 4) or (b1 shr 4)) + 1] +
+          Alphabet[((b1 and $0F) shl 2) + 1] + '=';
+      end;
+  end;
+end;
+
+{ Text → bytes, exactly as stored (ASCII names and DNS names only). }
+function BytesOfText(const S: RawByteString): TBytes;
+begin
+  Result := nil;
+  SetLength(Result, Length(S));
+  if Length(Result) > 0 then
+    Move(S[1], Result[0], Length(S));
+end;
+
+{ Append AChild and take ownership of it. AddChild refuses a child it cannot
+  take; that child then still belongs to the caller, so it is freed here rather
+  than left behind on the way out of a builder. }
+procedure AppendNode(AParent, AChild: TASN1Node);
+begin
+  try
+    AParent.AddChild(AChild);
+  except
+    AChild.Free;
+    raise;
+  end;
+end;
+
+{ "a, b,c" → ['a','b','c'], empty entries dropped. PosEx is not always
+  available, so the split walks the string with Copy. }
+function SplitNames(const AList: string): TCertNames;
+var
+  rest, name: string;
+  p: LongInt;
+begin
+  Result := nil;
+  rest := Trim(AList);
+  while rest <> '' do
+  begin
+    p := Pos(',', rest);
+    if p > 0 then
+    begin
+      name := Trim(Copy(rest, 1, p - 1));
+      rest := Trim(Copy(rest, p + 1, MaxInt));
+    end
+    else
+    begin
+      name := rest;
+      rest := '';
+    end;
+    if name <> '' then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[Length(Result) - 1] := name;
+    end;
+  end;
+end;
+
+{ AlgorithmIdentifier: a SEQUENCE of an algorithm OID and optional parameters.
+  AWithNULL writes the NULL parameters RSA carries (RFC 5958 §3, PKCS#1);
+  AParamOID writes a curve OID for an EC key; ECDSA has no parameters at all. }
+function BuildAlgorithmIdentifier(const AOID: string;
+  const AParamOID: string; AWithNULL: Boolean): TASN1Node;
+var
+  n: TASN1Node;
+begin
+  n := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+  try
+    AppendNode(n, ASN1_BuildOID(AOID));
+    if AWithNULL then
+      AppendNode(n, ASN1_BuildNULL);
+    if AParamOID <> '' then
+      AppendNode(n, ASN1_BuildOID(AParamOID));
+  except
+    n.Free;   { frees every child already appended }
+    raise;
+  end;
+  Result := n;
+end;
+
+{ Name ::= RDNSequence: SEQUENCE OF SET OF AttributeTypeAndValue. One RDN with
+  one commonName is all a throwaway certificate needs; a PrintableString is
+  what openssl writes for these names. }
+function BuildName(const ACN: string): TASN1Node;
+var
+  oidNode, valNode, atav, rdn: TASN1Node;
+begin
+  if ACN = '' then
+    raise Exception.Create('e2e: certificate name needs a non-empty CN');
+  valNode := ASN1_BuildPrintableString(ACN);   { refuses a non-printable CN }
+  oidNode := ASN1_BuildOID(CertOIDCommonName);
+  atav := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+  try
+    AppendNode(atav, oidNode);
+    oidNode := nil;   { appended: atav owns it now }
+    AppendNode(atav, valNode);
+    valNode := nil;
+  except
+    if oidNode <> nil then oidNode.Free;
+    if valNode <> nil then valNode.Free;
+    atav.Free;
+    raise;
+  end;
+  rdn := ASN1_BuildSet([atav]);   { takes atav }
+  Result := ASN1_BuildSequence([rdn]);   { takes rdn }
+end;
+
+{ Key identifier: SHA-256 of the public key DER, truncated to 20 bytes. The
+  public key DER is the content of the BIT STRING without the unused-bits byte,
+  exactly what RFC 5280 §4.2.1.2 says to hash. }
+function BuildKeyIdentifier(const APublicKeyDER: TBytes): TBytes;
+var
+  h: TBytes;
+begin
+  Result := nil;
+  h := SHA256(APublicKeyDER);
+  if Length(h) < CertKeyIdBytes then
+    raise Exception.CreateFmt('e2e: hash is %d bytes, too short for a key id',
+      [Length(h)]);
+  SetLength(Result, CertKeyIdBytes);
+  Move(h[0], Result[0], CertKeyIdBytes);
+end;
+
+{ A primitive context node [n] IMPLICIT: the value bytes are the content
+  itself, as X.509 writes dNSName and keyIdentifier. }
+function BuildImplicitTag(AN: LongInt; const AValue: TBytes): TASN1Node;
+var
+  n: TASN1Node;
+begin
+  n := TASN1Node.Create(tcContextSpecific, AN, False);
+  n.Data := AValue;
+  Result := n;
+end;
+
+{ Extension: a SEQUENCE of extnID OID, critical BOOLEAN DEFAULT FALSE and an
+  extnValue OCTET STRING holding the DER of the value. The default FALSE is
+  omitted, as DER requires and as openssl writes it. AValueNode is encoded and
+  freed here; the caller hands over ownership. }
+procedure AppendExtension(AParent: TASN1Node; const AOID: string;
+  ACritical: Boolean; AValueNode: TASN1Node);
+var
+  der: TBytes;
+  ext: TASN1Node;
+begin
+  try
+    der := EncodeDER(AValueNode);
+    ext := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+    try
+      AppendNode(ext, ASN1_BuildOID(AOID));
+      if ACritical then
+        AppendNode(ext, ASN1_BuildBoolean(True));
+      AppendNode(ext, ASN1_BuildOctetString(der));
+    except
+      ext.Free;
+      raise;
+    end;
+    AppendNode(AParent, ext);
+  finally
+    AValueNode.Free;
+  end;
+end;
+
+{ KeyUsage ::= BIT STRING, minimally encoded: the highest set bit decides the
+  number of octets and the trailing unused bits, because DER forbids unused
+  bits after the last set bit and RFC 5280 §4.2.1.3 asks for the minimum. }
+function BuildKeyUsage(AIsCA: Boolean; AKeyEncipherment: Boolean): TASN1Node;
+var
+  bits: array of LongInt;
+  count, hi, i, nbits, nbytes: LongInt;
+  content: TBytes;
+begin
+  if AIsCA then
+  begin
+    SetLength(bits, 2);
+    bits[0] := KU_KEY_CERT_SIGN;
+    bits[1] := KU_CRL_SIGN;
+  end
+  else
+  begin
+    count := 1;
+    if AKeyEncipherment then
+      Inc(count);
+    SetLength(bits, count);
+    bits[0] := KU_DIGITAL_SIGNATURE;
+    if AKeyEncipherment then
+      bits[1] := KU_KEY_ENCRYPTION;
+  end;
+
+  hi := 0;
+  for i := 0 to High(bits) do
+    if bits[i] > hi then
+      hi := bits[i];
+  nbits := hi + 1;
+  nbytes := (nbits + 7) div 8;
+  SetLength(content, nbytes);
+  for i := 0 to High(bits) do
+    content[bits[i] div 8] :=
+      content[bits[i] div 8] or (Byte($80) shr (bits[i] mod 8));
+  Result := ASN1_BuildBitString(content, nbytes * 8 - nbits);
+end;
+
+{ SubjectAltName ::= SEQUENCE OF GeneralName; dNSName is [2] IMPLICIT
+  IA5String, so a primitive context node carrying the name bytes. }
+function BuildSubjectAltName(const ADNSNames: TCertNames): TASN1Node;
+var
+  seq, gn: TASN1Node;
+  i: LongInt;
+begin
+  seq := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+  try
+    for i := 0 to High(ADNSNames) do
+    begin
+      gn := TASN1Node.Create(tcContextSpecific, 2, False);
+      gn.Data := BytesOfText(RawByteString(ADNSNames[i]));
+      AppendNode(seq, gn);
+    end;
+  except
+    seq.Free;
+    raise;
+  end;
+  Result := seq;
+end;
+
+{ Extensions [3] EXPLICIT SEQUENCE OF Extension: SKI, SAN, AKI,
+  basicConstraints, keyUsage and — for a server certificate — EKU serverAuth.
+  A self-signed certificate is its own issuer, so the authority key identifier
+  is its own subject key identifier. }
+function BuildExtensions(AIsCA: Boolean; AKeyEncipherment: Boolean;
+  const ADNSNames: TCertNames; const AKid: TBytes): TASN1Node;
+var
+  seq, inner: TASN1Node;
+begin
+  seq := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+  try
+    AppendExtension(seq, CertOIDSubjectKeyIdentifier, False,
+      ASN1_BuildOctetString(AKid));
+
+    if Length(ADNSNames) > 0 then
+      AppendExtension(seq, CertOIDSubjectAltName, False,
+        BuildSubjectAltName(ADNSNames));
+
+    { AuthorityKeyIdentifier: a SEQUENCE with an optional [0] keyIdentifier. }
+    inner := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+    try
+      AppendNode(inner, BuildImplicitTag(0, AKid));
+    except
+      inner.Free;
+      raise;
+    end;
+    AppendExtension(seq, CertOIDAuthorityKeyIdentifier, False, inner);
+
+    { BasicConstraints: a SEQUENCE of cA BOOLEAN DEFAULT FALSE and an optional
+      pathLenConstraint INTEGER. DER omits the default FALSE, so a leaf carries
+      an empty SEQUENCE and pathLen is always absent. }
+    inner := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+    try
+      if AIsCA then
+        AppendNode(inner, ASN1_BuildBoolean(True));
+    except
+      inner.Free;
+      raise;
+    end;
+    AppendExtension(seq, CertOIDBasicConstraints, True, inner);
+
+    AppendExtension(seq, CertOIDKeyUsage, True,
+      BuildKeyUsage(AIsCA, AKeyEncipherment));
+
+    if not AIsCA then
+      AppendExtension(seq, CertOIDExtendedKeyUsage, False,
+        ASN1_BuildSequence([ASN1_BuildOID(CertOIDServerAuth)]));
+  except
+    seq.Free;
+    raise;
+  end;
+  Result := ASN1_BuildContextTag(3, seq);   { takes seq }
+end;
+
+{ serialNumber INTEGER: positive and minimal. ASerial (big-endian) is used when
+  given; otherwise a fresh random value from tls.rand, never zero. }
+function BuildSerialNode(const ASerial: TBytes): TASN1Node;
+var
+  bn, candidate: TBN;
+  raw: TBytes;
+  n: TASN1Node;
+begin
+  if Length(ASerial) > 0 then
+    bn := TBN.FromBytes(ASerial, True)
+  else
+  begin
+    bn := nil;
+    repeat
+      raw := RandomBytes(CertSerialBytes);
+      candidate := TBN.FromBytes(raw, True);
+      if not candidate.IsZero then
+      begin
+        bn := candidate;
+        Break;
+      end;
+      candidate.Free;
+    until False;
+  end;
+  try
+    n := ASN1_BuildInteger(bn);
+  finally
+    bn.Free;
+  end;
+  Result := n;
+end;
+
+{ TBSCertificate: a SEQUENCE of version [0] EXPLICIT, serialNumber, signature
+  AlgorithmIdentifier, issuer Name, validity, subject Name,
+  subjectPublicKeyInfo and extensions [3] EXPLICIT (RFC 5280 §4.1). The version
+  value is 2 — RFC 5280 numbers versions from 0, so v3 is 2. The fields are
+  appended in that order because tls.x509 identifies them positionally.
+  ASPKI is taken by the sequence. }
+function BuildTBSCertificate(const AAlgOID: string; const AParamOID: string;
+  AWithNULL: Boolean; const ASpec: TCertSpec; ASPKI: TASN1Node;
+  const AKid: TBytes; const ADNSNames: TCertNames;
+  AKeyEncipherment: Boolean): TASN1Node;
+var
+  tbs, validity: TASN1Node;
+begin
+  { The checks run inside the try: ASPKI is handed over to this function, so
+    every path that raises must release it rather than leave it to a caller
+    that has already given it away. }
+  tbs := nil;
+  try
+    if ASpec.SubjectCN = '' then
+      raise Exception.Create('e2e: certificate needs a subject CN');
+    if ASpec.NotAfter < ASpec.NotBefore then
+      raise Exception.Create('e2e: certificate validity window is reversed');
+    tbs := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+    { version [0] EXPLICIT INTEGER 2 = v3, which the extensions require. }
+    AppendNode(tbs, ASN1_BuildContextTag(0, ASN1_BuildIntegerOf(2)));
+    AppendNode(tbs, BuildSerialNode(ASpec.Serial));
+    AppendNode(tbs, BuildAlgorithmIdentifier(AAlgOID, AParamOID, AWithNULL));
+    AppendNode(tbs, BuildName(ASpec.SubjectCN));   { issuer == subject }
+    { Validity is built incrementally: a UTCTime that cannot be encoded — a
+      year outside 1950..2049 — must not leave the notBefore already built
+      behind. }
+    validity := TASN1Node.Create(tcUniversal, Ord(atSequence), True);
+    try
+      AppendNode(validity, ASN1_BuildUTCTime(ASpec.NotBefore));
+      AppendNode(validity, ASN1_BuildUTCTime(ASpec.NotAfter));
+    except
+      validity.Free;   { frees the notBefore already appended }
+      raise;
+    end;
+    AppendNode(tbs, validity);
+    AppendNode(tbs, BuildName(ASpec.SubjectCN));
+    AppendNode(tbs, ASPKI);
+    ASPKI := nil;   { appended: tbs owns it now }
+    AppendNode(tbs, BuildExtensions(ASpec.IsCA, AKeyEncipherment, ADNSNames,
+      AKid));
+  except
+    if ASPKI <> nil then
+      ASPKI.Free;   { never appended: this function still owns it }
+    if tbs <> nil then
+      tbs.Free;   { frees every field appended so far, ASPKI included }
+    raise;
+  end;
+  Result := tbs;
+end;
+
+{ Big-endian signature bytes of exactly ALength octets: TBN.ToBytes drops
+  leading zero bytes, while a certificate signature is the full modulus length. }
+function PadToLength(const AData: TBytes; ALength: LongInt): TBytes;
+begin
+  Result := nil;
+  if Length(AData) > ALength then
+    raise Exception.CreateFmt('e2e: signature is %d bytes, expected %d',
+      [Length(AData), ALength]);
+  SetLength(Result, ALength);
+  if Length(AData) > 0 then
+    Move(AData[0], Result[ALength - Length(AData)], Length(AData));
+end;
+
+function BuildSelfSignedCertificate(const AKey: TRSAKey;
+  const ASpec: TCertSpec): TBytes;
+var
+  pubNode, spki, tbs, alg, sigNode, cert: TASN1Node;
+  pubDer, tbsDer, sigBytes, kid: TBytes;
+  hash: TBytes;
+  sigBN: TBN;
+begin
+  Result := nil;
+  if AKey = nil then
+    raise Exception.Create('e2e: a self-signed certificate needs a private key');
+  if (AKey.N = nil) or (AKey.E = nil) then
+    raise Exception.Create('e2e: the RSA key has no public part');
+
+  { SubjectPublicKeyInfo: a SEQUENCE of an AlgorithmIdentifier (rsaEncryption
+    with NULL parameters) and a BIT STRING holding the RSAPublicKey. The
+    RSAPublicKey DER is also what the key identifier hashes. }
+  pubNode := ASN1_BuildSequence([ASN1_BuildInteger(AKey.N),
+    ASN1_BuildInteger(AKey.E)]);
+  try
+    pubDer := EncodeDER(pubNode);
+  finally
+    pubNode.Free;
+  end;
+  kid := BuildKeyIdentifier(pubDer);
+  alg := BuildAlgorithmIdentifier(CertOIDRSAEncryption, '', True);
+  spki := ASN1_BuildSequence([alg, ASN1_BuildBitString(pubDer)]);
+
+  tbs := BuildTBSCertificate(CertOIDSHA256WithRSA, '', True, ASpec, spki, kid,
+    SplitNames(ASpec.ServerNames), True);
+  try
+    { The signature covers the DER of the TBSCertificate itself, so the outer
+      AlgorithmIdentifier and the signature BIT STRING stay outside it. }
+    tbsDer := EncodeDER(tbs);
+    hash := SHA256(tbsDer);
+    sigBN := AKey.SignPKCS1v15(hash, CertOIDSHA256Digest);
+    try
+      sigBytes := PadToLength(sigBN.ToBytes(True),
+        (AKey.N.BitLength + 7) div 8);
+    finally
+      sigBN.Free;
+    end;
+
+    alg := BuildAlgorithmIdentifier(CertOIDSHA256WithRSA, '', True);
+    sigNode := ASN1_BuildBitString(sigBytes);
+    cert := ASN1_BuildSequence([tbs, alg, sigNode]);
+    tbs := nil;   { cert owns the TBSCertificate now }
+    try
+      Result := EncodeDER(cert);
+    finally
+      cert.Free;
+    end;
+  finally
+    if tbs <> nil then
+      tbs.Free;
+  end;
+end;
+
+function BuildSelfSignedCertificate(const AKey: TECPrivateKey;
+  const ASpec: TCertSpec): TBytes;
+var
+  sigAlg, curveOID: string;
+  spki, tbs, alg, sigNode, cert: TASN1Node;
+  point, tbsDer, sigDer, kid: TBytes;
+  sig: TECDsaSig;
+begin
+  Result := nil;
+  if AKey = nil then
+    raise Exception.Create('e2e: a self-signed certificate needs a private key');
+  if AKey.PublicKey = nil then
+    raise Exception.Create('e2e: the EC key has no public point');
+
+  { The signature algorithm and the curve OID follow the curve; ECDSA carries
+    no algorithm parameters (RFC 5915 §4). }
+  if AKey.CurveName = 'P-384' then
+  begin
+    sigAlg := CertOIDECDSASHA384;
+    curveOID := CertOIDP384;
+  end
+  else
+  begin
+    sigAlg := CertOIDECDSASHA256;
+    curveOID := CertOIDP256;
+  end;
+
+  point := AKey.PublicPointBytes;   { uncompressed 0x04||X||Y }
+  kid := BuildKeyIdentifier(point);
+  alg := BuildAlgorithmIdentifier(CertOIDECPublicKey, curveOID, False);
+  spki := ASN1_BuildSequence([alg, ASN1_BuildBitString(point)]);
+
+  tbs := BuildTBSCertificate(sigAlg, '', False, ASpec, spki, kid,
+    SplitNames(ASpec.ServerNames), False);
+  try
+    tbsDer := EncodeDER(tbs);
+    sig := AKey.Sign(tbsDer);   { ECDSA, hash selected by the curve }
+    try
+      { An X.509 ECDSA signature is the DER SEQUENCE (r, s). }
+      sigNode := ASN1_BuildSequence([ASN1_BuildInteger(sig.R),
+        ASN1_BuildInteger(sig.S)]);
+      try
+        sigDer := EncodeDER(sigNode);
+      finally
+        sigNode.Free;
+      end;
+    finally
+      sig.Free;
+    end;
+
+    alg := BuildAlgorithmIdentifier(sigAlg, '', False);
+    sigNode := ASN1_BuildBitString(sigDer);
+    cert := ASN1_BuildSequence([tbs, alg, sigNode]);
+    tbs := nil;
+    try
+      Result := EncodeDER(cert);
+    finally
+      cert.Free;
+    end;
+  finally
+    if tbs <> nil then
+      tbs.Free;
+  end;
+end;
+
+function MakeCertSpec(const ASubjectCN, AServerNames: string;
+  AIsCA: Boolean): TCertSpec;
+begin
+  Result.SubjectCN := ASubjectCN;
+  Result.ServerNames := AServerNames;
+  Result.NotBefore := NowUTC - 1;
+  Result.NotAfter := NowUTC + 365;
+  Result.IsCA := AIsCA;
+  Result.Serial := nil;
+end;
+
+function CertificatePEM(const ADER: TBytes): RawByteString;
+var
+  b64, text: string;
+  i: LongInt;
+begin
+  b64 := Base64EncodeBytes(ADER);
+  text := PEMCertHeader + #13#10;
+  i := 1;
+  while i <= Length(b64) do
+  begin
+    text := text + Copy(b64, i, PEMCertLineChars) + #13#10;
+    Inc(i, PEMCertLineChars);
+  end;
+  Result := RawByteString(text + PEMCertFooter + #13#10);
 end;
 
 end.

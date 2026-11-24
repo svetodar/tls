@@ -15,9 +15,9 @@ them.
 | E | integration: TLS socket layer, OpenSSL-free HTTPS client | done |
 | F | TLS 1.3 client (RFC 8446, 1-RTT, HKDF, AEAD-only, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | planned (`docs/plan-server.md`) |
+| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | in progress — stage S1 (key import, `tls.privkey`) done; protocol stages planned (`docs/plan-server.md`) |
 
-Test suite: `make test` → **386 tests, 0 errors, 0 failures** (FPC
+Test suite: `make test` → **416 tests, 0 errors, 0 failures** (FPC
 3.2.2); `make check-no-openssl` → no OpenSSL unit references. The
 end-to-end tests drive a real `openssl s_server` and are skipped when the
 `openssl` CLI is unavailable; the network-required test to `example.com` only
@@ -263,7 +263,7 @@ The snapshot date stays `2026-10-22` (Unix days 20748): an extra anchor is not
 a snapshot refresh, and `EmbeddedRootsDate`/`EmbeddedRootsIsStale` keep
 reporting the age of the Mozilla set.
 
-`TRootsTests` now has **19** cases (the suite is 386 tests). The new
+`TRootsTests` now has **19** cases (the suite stood at 386 tests then). The new
 `TestRussianTrustedRootCaIsPresent` asserts that the root is in the shipped
 table exactly once by subject and exactly once by published fingerprint — so a
 lost `--extra` input, a duplicated record and a replaced certificate each fail
@@ -277,6 +277,118 @@ from `certs/`, the extra PEM included, and reports it byte-identical),
 `make test` (386 tests) and `make check-no-openssl` (no OpenSSL unit
 reference). `make roots` run twice produces the same bytes, and a host without
 `certs/extra/` behaves exactly as in task 19.
+
+## Server private key import (task 21, stage S1 of milestone H)
+
+`tls.privkey` is the only reader of private keys in the library: PEM or DER
+bytes go in, a usable key object comes out, and the server units (tasks 22, 23)
+receive keys only as objects — key material is never written back out, logged or
+embedded in the executable.
+
+- **Dispatch without reading key fields.** `SplitPEMKey` takes the first
+  private-key block of a PEM text and decides the format by an exact header
+  match (`RSA PRIVATE KEY` → PKCS#1, `PRIVATE KEY` → PKCS#8,
+  `EC PRIVATE KEY` → SEC1), so `PRIVATE KEY` is never mistaken for
+  `RSA PRIVATE KEY` or for `ENCRYPTED PRIVATE KEY`; certificate blocks and
+  stray text outside the markers are ignored. `DetectDERKey` routes a bare DER
+  blob by its shape: a version INTEGER followed by an INTEGER is PKCS#1, by an
+  OCTET STRING is SEC1, by an AlgorithmIdentifier SEQUENCE is PKCS#8 whose
+  algorithm OID says RSA or EC. Both return a `TKeyBlob` (format + DER).
+- **The PEM splitter and base64 decoder stay local to the unit**, following the
+  `tools/rootsgen` precedent: a layer-2 unit does not pull `tls.certstore` in
+  for four header constants and a base64 decoder, and keeps its own byte-wise
+  marker search (`PosEx` is not available) and strict RFC 4648 decoder.
+- **Parsers.** `ParsePKCS1PrivateKey` (RFC 8016 A1.2.1) → `TRSAKey`;
+  `ParsePKCS8PrivateKey` (RFC 5958 envelope: `id-rsaEncryption` or
+  `id-ecPublicKey`, parameters NULL for RSA or a supported curve OID for EC)
+  with `ParsePKCS8RSAPrivateKey` and `ParsePKCS8ECPrivateKey` layered on it;
+  `ParseSEC1ECPrivateKey` (RFC 5915) → `TECKeypair` plus a freshly built
+  `TECCurve`, wrapped by `TECPrivateKey`, which owns both halves and exposes
+  `Sign`/`Verify` (ECDSA with the hash the curve selects) and
+  `PublicPointBytes` (the uncompressed `0x04||X||Y` point a Certificate message
+  carries).
+- **Checked before any object exists:** version 0 (PKCS#1/PKCS#8) or 1 (SEC1);
+  positively and minimally encoded INTEGERs; `e > 1`, `p, q > 1`, `p*q = n`,
+  `d < n`, `dp = d mod (p-1)`, `dq = d mod (q-1)`, `c = q^-1 mod p`; an EC
+  scalar of exactly the field size of the curve and in `[1, n-1]`; a public
+  point on the curve equal to scalar·G, derived from the scalar when the
+  structure carries none. The curve is the named OID when present, otherwise
+  the one whose field size matches the scalar (32 bytes → P-256, 48 → P-384).
+  RFC 5915 puts the public key in `[0]` and the parameters in `[1]`, openssl
+  writes them the other way round, so the two optional elements are classified
+  by what they hold rather than by their context tag.
+- **Encrypted keys are refused, never decrypted:** the `ENCRYPTED PRIVATE KEY`
+  header, the version-less `EncryptedPrivateKeyInfo` shape openssl writes and
+  every PBES1/PBES2 algorithm OID raise `EKeyImportError`, which derives from
+  `EASN1Error` so a caller may catch either. Truncated PEM/DER, a truncated
+  inner key inside PKCS#8, an unknown algorithm OID, a wrong PKCS#8 version, a
+  certificate fed as a key, an out-of-range EC scalar, a mismatched public
+  point and unsupported explicit parameters or attributes are refused the same
+  way, with nothing returned.
+- `tls.rsa` grew `FromPrivate(n, e, d, p, q)` — clones all five components and
+  rejects nil/zero values, `p*q <> n` and `d >= n` — and writable `D`/`P`/`Q`
+  setters that clone the given value and release the previous one, so the
+  caller keeps ownership of its own `TBN`s.
+- `tls.asn1` grew `EKeyImportError` in its interface section and a DER node
+  builder for the generation side: `TASN1Node.AddChild` (ownership-taking
+  append, rejecting nil/self/already-owned children) plus
+  `ASN1_BuildSequence/Set/Integer/IntegerOf/Boolean/NULL/OID/BitString/
+  OctetString/PrintableString/UTF8String/UTCTime/ContextTag`, each
+  minimal-encoded per X.690 §8.4/§12.5. The key parsers only read DER; the
+  builders are used by the test-side certificate generator.
+- **Test-side certificate generation** (the second commit of the task):
+  `BuildSelfSignedCertificate`/`CertificatePEM` in `tests/e2e_support.pas`
+  assemble a whole X.509 v3 certificate (TBS, SPKI, SKI/SAN/AKI/
+  BasicConstraints/KeyUsage/EKU, random positive serial) with those builders
+  and sign over exactly the TBSCertificate's own DER bytes — RSA with
+  sha256WithRSAEncryption and PKCS#1 v1.5, EC with ecdsa-with-SHA256/384.
+  `tests/tools/certgen.lpr` (`make certgen`) imports a key through
+  `tls.privkey`, writes the PEM plus the TBSCertificate and signature bytes for
+  the cross-checks, and self-verifies the result with `tls.x509`;
+  `tests/fixtures/gen_certs.sh` calls it for six fixture certificates and fails
+  when openssl disagrees about the published public key, the signature, the
+  algorithm name or the extensions. Only PEM is written (`*.pem` is
+  git-ignored): the serial is random, so a regenerated certificate is never
+  byte-identical and must not be committed.
+- **Fixtures.** `gen_certs.sh` now also emits RSA 2048 as PKCS#1 PEM/DER and
+  PKCS#8 PEM/DER plus an encrypted PKCS#8, and EC P-256/P-384 as SEC1 PEM/DER
+  and PKCS#8 PEM/DER (`srv_*.key`, git-ignored, rebuilt by `make fixtures`).
+  The script itself asserts that every encoding of one key publishes the same
+  modulus and public point, so the variants cannot drift apart from each other.
+- **Tests** (`tests/test_privkey.pas`, `TPrivKeyTests`, 16 cases, registered in
+  `tests/testrunner.lpr`): parsed values are compared with what the generator
+  publishes rather than with our own encoder; the PKCS#1 and PKCS#8 encodings of
+  one key must parse to identical material; signatures made with an imported key
+  must pass `openssl dgst -verify` and openssl's signatures must pass our
+  verifier (RSA PKCS#1 v1.5, RSA-PSS SHA-256 with a 32-byte salt, ECDSA on
+  P-256 and P-384); four negative tests refuse ~120 crafted malformed inputs
+  with `EKeyImportError`. `TestImportNoLeak` measures
+  `GetFPCHeapStatus.CurrHeapUsed` around a full import cycle under
+  `{$ifdef TLS_HEAPTRACE}`.
+- **PKCS#1 v1.5 `DigestInfo` pinned against openssl.** `PKCS1v15Encode` now
+  names its length arithmetic (`algLen` = OID TLV + NULL TLV, `innerLen` =
+  AlgorithmIdentifier TLV, outer length = TLV totals of the children) instead of
+  spelling the same numbers out inline; the encoded EM is byte-identical with
+  `openssl dgst -sha256 -sign` on `tests/fixtures/srv_rsa_pkcs1.key` and matches
+  RFC 8017 Appendix A.2.4 for MD5/SHA-1/SHA-224/SHA-256/SHA-384/SHA-512.
+
+State of the acceptance checks:
+
+- `make test` → **416 tests, 0 errors, 0 failures** (the suite grew by 16 in
+  `TPrivKeyTests`, 12 DER-builder cases in `TASN1Tests` and 2 in `TRSATests`).
+- `make check-no-openssl` → no OpenSSL unit reference.
+- `make leaktest` runs `TCertVerifyTests` and `TPrivKeyTests`, one invocation
+  per suite, because `consoletestrunner` keeps only the last `--suite=` flag it
+  is given (a comma-separated list works, repeated flags do not). Both suites
+  pass with 0 failures, and the success paths are allocation-neutral: a
+  standalone heap-traced run of every import path (PKCS#1 PEM/DER, PKCS#8
+  PEM/DER, SEC1 and PKCS#8 EC on both curves, with PKCS#1 v1.5 and ECDSA
+  signatures) reports no unfreed block. **Still open:** the dump at process exit
+  names 12 unfreed blocks (976 bytes) whose traces end in the malformed-input
+  rejection helpers of `tests/test_privkey.pas` (`RejectPKCS1`,
+  `RejectPKCS8RSA`, `RejectPKCS8EC`, `TestMalformedECKeyRejected`), i.e.
+  temporaries left behind while refusing an input. Closing them belongs to the
+  leak audit of this task; the parser behaviour itself is unchanged.
 
 ## Verified vectors
 
@@ -304,6 +416,14 @@ reference). `make roots` run twice produces the same bytes, and a host without
   constraints.
 - **Certificates:** chain verification, expired/mismatch/non-CA cases, host
   matching (exact, wildcard, case-insensitive).
+- **Private keys:** PKCS#1, PKCS#8 and SEC1 keys in PEM and DER compared with
+  what the generator publishes — `openssl rsa -modulus`, `openssl rsa/ec -pubout`
+  (the SPKI parsed with `tls.asn1`) and the `rsa/ec -text` hex blocks for `d`,
+  `p`, `q` and the EC scalar — and the encodings of one key agreeing with each
+  other. RSA PKCS#1 v1.5 and RSA-PSS signatures and ECDSA P-256/P-384
+  signatures are cross-checked both ways with `openssl dgst -sign`/`-verify`,
+  tampered signatures and cross-curve signatures refused; encrypted PKCS#8 and
+  ~120 crafted malformed inputs are refused with `EKeyImportError`.
 - **TLS 1.2:** record-layer limits and error paths, handshake flight
   assembly, CCS, Finished/VerifyData (constant-time), alerts; end-to-end
   handshake + HTTP exchange with `openssl s_server` for
