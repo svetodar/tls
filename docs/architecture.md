@@ -14,8 +14,11 @@ it:
 [1] rsa, ec, x25519, dh            (use [0])
 [2] asn1 -> x509 -> certstore      (verification uses [1] and sha2)
                    roottable -> roots   (embedded root snapshot)
+                   privkey              (server keys, planned — task 21)
 [3] prf, tls12, tls13              (use everything below)
+    tls12server, tls13server       (planned — tasks 22, 23)
 [4] tls.tlssocket, examples        (use [3])
+    tls.tlsserversocket            (planned — task 24)
 ```
 
 `tls.roottable` sits beside `tls.certstore`: it depends on it (and on
@@ -23,6 +26,11 @@ it:
 knows about the root resource, and neither `tls.roottable` nor `tls.roots`
 adds an external dependency — the snapshot is carried inside the executable
 and parsed by this library.
+
+The server units marked *planned* belong to milestone H
+([`plan-server.md`](plan-server.md)) and do not exist yet; they will be added
+by tasks 21–24 and documented here when they ship. They reuse the layer-3
+record/handshake code and speak through the same `ITLSTransport`.
 
 ## Units
 

@@ -15,6 +15,7 @@ them.
 | E | integration: TLS socket layer, OpenSSL-free HTTPS client | done |
 | F | TLS 1.3 client (RFC 8446, 1-RTT, HKDF, AEAD-only, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
+| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | planned (`docs/plan-server.md`) |
 
 Test suite: `make test` → **386 tests, 0 errors, 0 failures** (FPC
 3.2.2); `make check-no-openssl` → no OpenSSL unit references. The

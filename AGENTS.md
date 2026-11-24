@@ -6,9 +6,11 @@ details that belong to a particular development tool or harness.
 
 ## What this project is
 
-A pure Free Pascal implementation of a **TLS client** and of all the
-cryptographic primitives it needs. The library must stay free of external
-crypto dependencies: no OpenSSL, no libcrypto, no other C library, no `openssl`
+A pure Free Pascal implementation of a **TLS client and a TLS server** and of
+all the cryptographic primitives they need. The client is the primary product;
+the server (milestone H, `docs/plan-server.md`) reuses the same primitives and
+record/handshake plumbing. The library must stay free of external crypto
+dependencies: no OpenSSL, no libcrypto, no other C library, no `openssl`
 unit from FPC. Everything is implemented in Pascal, on top of the RTL and the
 standard FPC packages only.
 
@@ -42,7 +44,12 @@ Do not introduce other natural languages in code or docs.
   never commit them.
 - `tests/tools/` — standalone debugging programs; not part of the test run.
 - `docs/tasks/NN-<name>.md` — one task spec per work item, with goal, inputs,
-  outputs, acceptance criteria and references.
+  outputs, acceptance criteria and references. Numbers are assigned once and
+  never reused: 01–20 are the client milestones, 21–26 are the server stages
+  (S1–S6 of `docs/plan-server.md`).
+- `docs/plan.md` — the client plan and the task table; `docs/plan-server.md` —
+  the server plan (milestone H). Both are the source of truth for scope, so a
+  scope change must be reflected in them and in this file.
 - `docs/` — design, plan, progress notes. Update the docs together with code
   that changes documented behaviour.
 
@@ -52,10 +59,12 @@ The library is layered bottom-up; a layer may only depend on layers below it:
 
 ```
 [0] bn, rand, sha2 -> hmac, aes, chacha20
-[1] rsa, ec, dh                    (use [0])
-[2] asn1 -> x509 -> certstore      (verification uses [1] and sha2)
-[3] prf, tls12 (-> tls13 planned)  (use everything below)
-[4] socket layer and host integration (planned)
+[1] rsa, ec, x25519, dh            (use [0])
+[2] asn1 -> x509 -> certstore -> roottable -> roots
+    privkey (uses [0], [1] and asn1/x509)
+[3] prf, tls12, tls13              (use everything below)
+    tls12server, tls13server       (server side, same layers as the clients)
+[4] tlssocket (client), tlsserversocket (listener), host integration
 ```
 
 - Protocol code must never talk to a socket or a file directly: `tls.tls12`
@@ -63,9 +72,17 @@ The library is layered bottom-up; a layer may only depend on layers below it:
   protocol code transport-agnostic so it stays testable in memory.
 - The library must not know about its consumers. No host-specific unit names,
   paths, messages or configuration.
-- Only client-side TLS is in scope. Server mode, renegotiation, TLS 1.0/1.1,
-  CBC cipher suites and static-RSA key exchange are out of scope; unsupported
-  suites must produce a clear error, never a silent misbehaviour.
+- Both sides of TLS are in scope: the client (milestones D, E, F) and the
+  server (milestone H, planned in `docs/plan-server.md`). Renegotiation,
+  TLS 1.0/1.1, CBC cipher suites and static-RSA key exchange stay out of
+  scope, and so do PSK resumption, 0-RTT/early data, `NewSessionTicket`,
+  `KeyUpdate`, HelloRetryRequest, mutual TLS (client certificates), ALPN
+  enforcement and OCSP stapling. Unsupported suites, groups, schemes and
+  versions must produce a clear error, never a silent misbehaviour.
+- Server protocol code follows the same rule as the client: it speaks through
+  `ITLSTransport` (`Accept(ATransport)`), never through a socket or a file, so
+  a handshake is testable over paired memory streams. The listener lives in
+  layer 4.
 
 ## Definition of done
 
@@ -76,10 +93,18 @@ The library is layered bottom-up; a layer may only depend on layers below it:
    own output alone.
 3. The end-to-end test may be skipped where the `openssl` CLI is unavailable,
    but it must pass where it is available — never delete or weaken it to get
-   green.
-4. Public API or layout changes are reflected in `docs/architecture.md`
+   green. The same holds for the server interop tests driven by
+   `openssl s_client`.
+4. Server code is tested against the library's own client (in memory over
+   paired transports and over a loopback socket) and against `openssl
+   s_client`. Handshake signatures produced by the server (`ServerKeyExchange`,
+   `CertificateVerify`) are checked by an independent reference
+   (`openssl dgst`/`openssl verify` on fixtures), not only by our own verifier.
+5. `make leaktest` stays green on the server paths: a handshake must leave the
+   heap allocation-neutral.
+6. Public API or layout changes are reflected in `docs/architecture.md`
    (and `docs/progress.md` when relevant).
-5. Every source file starts with a comment block containing
+7. Every source file starts with a comment block containing
    `SPDX-License-Identifier: Apache-2.0`.
 
 ## Crypto engineering rules
@@ -91,6 +116,13 @@ The library is layered bottom-up; a layer may only depend on layers below it:
   directory for the end-to-end tests.
 - Randomness comes from `tls.rand` only; never use `Random()`/`RandSeed` for
   key material, nonces or IVs.
+- Server key material enters the library only through `tls.privkey`
+  (PEM/PKCS#1/PKCS#8/SEC1 readers) and is handed to the server object as an
+  object, never written back out: the library must not serialize a private key
+  to disk, log it, or embed it in the executable. Server-side ephemeral
+  (EC)DHE key pairs are generated from `tls.rand` and freed when the session
+  ends. Malformed key input raises a typed `EKeyImportError`, never a partial
+  key.
 - Reject malformed input loudly: parsers (DER, X.509, handshake, records) must
   raise a typed error (`EASN1Error`, `EX509Error`, `ETLS12Error`, …) instead of
   returning partial data. Lengths and bounds are always validated before use.
@@ -116,9 +148,11 @@ The library is layered bottom-up; a layer may only depend on layers below it:
 ## How to work on a task
 
 1. Read the matching spec in `docs/tasks/` and the relevant part of
-   `docs/architecture.md`.
+   `docs/architecture.md`; for a server stage (tasks 21–26) also read the
+   stage it belongs to in `docs/plan-server.md`.
 2. Implement the unit (or the change) together with its tests.
-3. Run `make test`; fix until green.
+3. Run `make test`; fix until green. Run `make leaktest` and
+   `make check-no-openssl` when the change touches crypto or a new unit.
 4. Update docs (task spec status, `docs/progress.md` notes, README unit table
    if a unit was added).
 5. Keep commits focused: one task per commit, message in the imperative mood,

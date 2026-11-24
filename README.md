@@ -19,6 +19,8 @@ The library targets **FPC 3.2.2** and is written in plain Object Pascal
 | D | TLS 1.2 client (record layer, handshake, AEAD suites) | done |
 | E | integration: TLS socket layer, drop-in replacement for OpenSSL | done |
 | F | TLS 1.3 client (1-RTT, AEAD, HKDF, X25519) | done |
+| G | trust sources: Windows system store, embedded root bundle | done |
+| H | TLS server (1.2 and 1.3): key import, handshake builders, listener | planned — `docs/plan-server.md` |
 
 TLS 1.2 and TLS 1.3 currently interoperate end to end with a real TLS
 server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
@@ -26,10 +28,12 @@ server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
 `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256` (ECDSA or
 RSA-PSS CertificateVerify), with the X25519, secp256r1 and secp384r1
 groups. A complete HTTPS client can be built on top of the library without
-system OpenSSL (see `examples/https_client.pas`). Server-side TLS,
-renegotiation, TLS 1.0/1.1, CBC suites and static-RSA key exchange are
-intentionally out of scope. TLS 1.3 does not implement 0-RTT/PSK
-resumption, HelloRetryRequest or KeyUpdate.
+system OpenSSL (see `examples/https_client.pas`). A server side for both
+versions is planned as milestone H (`docs/plan-server.md`). Renegotiation,
+TLS 1.0/1.1, CBC suites and static-RSA key exchange are intentionally out of
+scope, as are PSK resumption, 0-RTT, `NewSessionTicket`/`KeyUpdate`,
+HelloRetryRequest, mutual TLS and ALPN enforcement; unsupported requests are
+rejected with a clear error.
 
 Test suite: **`make test` → 386 tests, 0 errors, 0 failures** (FPC
 3.2.2; the end-to-end tests are skipped when the `openssl` CLI or the

@@ -12,6 +12,11 @@ The result is an HTTPS-capable client that works in environments where OpenSSL
 is absent, outdated (FPC 3.2.2's `openssl` unit does not know OpenSSL 3.x) or
 undesirable.
 
+The same primitives and record/handshake plumbing then serve a **TLS server**
+(milestone H). The server is planned separately in
+[`plan-server.md`](plan-server.md); this file keeps the client plan and the
+shared task numbering.
+
 ## Scope
 
 In scope:
@@ -21,18 +26,24 @@ In scope:
 2. **Asymmetric crypto (layer 1):** RSA (PKCS#1 v1.5, PSS, RSAES),
    EC (NIST P-256/P-384, ECDHE, ECDSA), X25519 (Curve25519), finite-field
    DH (DHE).
-3. **Certificates (layer 2):** ASN.1/DER parser, X.509 v3 parsing, trust
-   store and chain/signature/validity verification, with trust anchors taken
-   from an explicit store, from a root bundle embedded in the executable or,
-   on Windows, from the system certificate store.
-4. **TLS (layer 3):** a TLS 1.2 client (record layer, handshake, AEAD cipher
-   suites) and, as an extension, a TLS 1.3 client.
-5. **Integration (layer 4):** a socket handler compatible with FPC
-   `sslsockets`, plus an OpenSSL-free HTTPS example.
+3. **Certificates and keys (layer 2):** ASN.1/DER parser, X.509 v3 parsing,
+   trust store and chain/signature/validity verification, with trust anchors
+   taken from an explicit store, from a root bundle embedded in the executable
+   or, on Windows, from the system certificate store; plus private-key import
+   (PEM, PKCS#1, PKCS#8, SEC1) for the server side.
+4. **TLS (layer 3):** TLS 1.2 and TLS 1.3 clients (record layer, handshake,
+   AEAD cipher suites) and the matching server side of both versions — message
+   builders, negotiation and record protection in both directions.
+5. **Integration (layer 4):** a client socket handler compatible with FPC
+   `sslsockets`, an OpenSSL-free HTTPS example, and a server listener with an
+   HTTPS server example.
 
-Out of scope: server mode, renegotiation, TLS 1.0/1.1, CBC cipher suites and
-static-RSA key exchange (only ephemeral key exchange with AEAD is supported),
-PKCS#12/CMS and certificate generation.
+Out of scope: renegotiation, TLS 1.0/1.1, CBC cipher suites and static-RSA key
+exchange (only ephemeral key exchange with AEAD is supported), PSK resumption,
+0-RTT/early data, `NewSessionTicket`, `KeyUpdate`, HelloRetryRequest, mutual
+TLS (client certificates), ALPN enforcement beyond advertising, OCSP stapling,
+PKCS#12/CMS, and certificate generation as a library API — self-signed
+certificates exist only as test fixtures.
 
 ## Architecture
 
@@ -41,16 +52,22 @@ Layers, bottom-up; each layer depends only on the ones below it:
 ```
 [0] bn, rand, sha2 -> hmac, aes, chacha20
 [1] rsa, ec, x25519, dh            (use [0])
-[2] asn1 -> x509 -> certstore -> roottable -> roots  (verification uses [1] and sha2)
+[2] asn1 -> x509 -> certstore -> roottable -> roots; privkey
+    (verification uses [1] and sha2; privkey uses asn1/x509 and [1])
 [3] prf, tls12, tls13              (use everything below)
-[4] socket layer and host integration (planned)
+    tls12server, tls13server       (server side, same dependencies)
+[4] tlssocket (client), tlsserversocket (listener), host integration
 ```
 
 - **Layer 0 (primitives):** independent of each other except HMAC → SHA-2.
-- **Layer 1 (asymmetric):** RSA, EC, DH; depend on BN and the CSPRNG.
-- **Layer 2 (certificates):** ASN.1 → X.509 → chain verification.
-- **Layer 3 (TLS):** TLS 1.2/1.3; depend on all primitives and verification.
-- **Layer 4 (integration):** the TLS socket layer and its consumers.
+- **Layer 1 (asymmetric):** RSA, EC, X25519 and DH; depend on BN and the CSPRNG.
+- **Layer 2 (certificates and keys):** ASN.1 → X.509 → chain verification, the
+  embedded root table, and private-key import for the server.
+- **Layer 3 (TLS):** TLS 1.2/1.3 clients and servers; depend on all primitives
+  and verification. Both sides speak through `ITLSTransport`, so a handshake is
+  testable over paired memory streams.
+- **Layer 4 (integration):** the client socket layer, the server listener and
+  their consumers.
 
 See [`architecture.md`](architecture.md) for the unit-by-unit breakdown.
 
@@ -80,6 +97,16 @@ Each work item has a specification in [`docs/tasks/`](tasks/):
 | 18 | `18-windows-default-cert-store.md` | 2, 4 | 10, 11, 14 |
 | 19 | `19-embedded-roots.md` | 2 | 03, 10, 11 |
 | 20 | `20-russian-trusted-root-ca.md` | 2 | 10, 11, 19 |
+| 21 | `21-server-key-import.md` | 1, 2 | 06, 07, 09, 10 |
+| 22 | `22-tls12-server.md` | 3 | 12, 21 |
+| 23 | `23-tls13-server.md` | 3 | 13, 22 |
+| 24 | `24-server-socket.md` | 4 | 14, 22, 23 |
+| 25 | `25-server-e2e.md` | 4 | 24 |
+| 26 | `26-server-docs.md` | docs | 21–25 |
+
+Tasks 21–26 are milestone H (the server); they correspond to stages S1–S6 of
+[`plan-server.md`](plan-server.md), which holds the gap analysis and the
+acceptance criteria for the whole milestone.
 
 ## Milestones
 
@@ -115,6 +142,15 @@ Each work item has a specification in [`docs/tasks/`](tasks/):
   `subag` project (bump `deps/tls`, make `EmbeddedRoots` the default trust
   source, drop the "put ca-bundle.pem next to the program" message) — see
   `docs/tasks/19-embedded-roots.md`, *Follow-up stages*.
+- **H — TLS server (21–26).** The server side of TLS 1.2 and TLS 1.3: private
+  key import (`tls.privkey`), handshake message builders and negotiation, the
+  server state machines (`TTLS12Server`, `TTLS13Server`) over `ITLSTransport`,
+  a layer-4 listener with an HTTPS server example, and interop with
+  `openssl s_client`. Planned in [`plan-server.md`](plan-server.md), stage per
+  stage: S1 keys, S2 TLS 1.2, S3 TLS 1.3, S4 socket, S5 interop, S6 docs. Scope
+  adopted 2026-11-24; no server code yet. Renegotiation, PSK resumption, 0-RTT,
+  HelloRetryRequest, `NewSessionTicket`/`KeyUpdate`, mutual TLS and ALPN
+  enforcement stay out of scope and are rejected loudly.
 
 ## Risks
 
@@ -131,17 +167,32 @@ Each work item has a specification in [`docs/tasks/`](tasks/):
 - **Server compatibility.** The cipher suites that providers actually use
   must be covered (ECDHE + AES-GCM first). Mitigation: end-to-end tests
   against several real endpoints.
+- **Server signing.** `ServerKeyExchange` and `CertificateVerify` must match
+  the RFC byte-for-byte, including the TLS 1.3 context strings, and the TLS 1.2
+  downgrade sentinels must be present when both versions are served.
+  Mitigation: verify every server signature with an independent reference
+  (`openssl dgst`/`openssl verify`) and drive the handshake with
+  `openssl s_client`.
+- **Secret handling on the server.** The private key and the ephemeral (EC)DHE
+  key pair live in process memory. Mitigation: keys enter only through
+  `tls.privkey`, comparisons of `Finished`/`verify_data` stay constant time,
+  and nothing secret is logged or serialized.
 - **Code size.** Tens of thousands of lines. Mitigation: strict modularity;
   every unit is self-contained and tested in isolation.
 
 ## General acceptance criteria
 
 1. `make test` passes without system OpenSSL (`openssl`/`opensslsockets` are
-   not in any `uses` clause).
+   not in any `uses` clause); `make check-no-openssl` stays green.
 2. An HTTPS request to a real endpoint returns correctly and the certificate
    is verified.
 3. Every primitive is covered by tests with published vectors.
-4. `docs/architecture.md` and `docs/progress.md` reflect the current state.
+4. The server completes a handshake with the library's own client in memory and
+   over a loopback socket, and with `openssl s_client` where that CLI is
+   available; server signatures are checked against an independent reference.
+   `make leaktest` stays green on the server paths.
+5. `docs/architecture.md`, `docs/progress.md`, `docs/plan.md`,
+   `docs/plan-server.md` and `AGENTS.md` reflect the current state.
 
 ## OpenSSL sources
 
