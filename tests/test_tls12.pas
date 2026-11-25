@@ -55,6 +55,10 @@ type
     procedure TestFinishedVerifyDataCheck;
     procedure TestWrongFinishedVerifyDataRejected;
 
+    { --- RSA signature bytes --- }
+    procedure TestRSASignatureBytesPaddedToModulus;
+    procedure TestRSASignatureBytesRejectsWrongLength;
+
     { --- Alert --- }
     procedure TestAlertRoundTrip;
     procedure TestFatalAlert;
@@ -65,7 +69,7 @@ type
 implementation
 
 uses
-  SysUtils, tls.tls12, tls.sha2, tls.hmac;
+  SysUtils, tls.bn, tls.tls12, tls.sha2, tls.hmac;
 
 { ==================================================================== }
 { Helper functions                                              }
@@ -504,7 +508,7 @@ begin
   AssertTrue('default groups present', Length(Groups) > 0);
   for i := 0 to High(Groups) do
   begin
-    Implemented := TTLS12ECDHEClientKey.IsSupportedGroup(Groups[i]) or
+    Implemented := TTLS12ECDHEKey.IsSupportedGroup(Groups[i]) or
       (Groups[i] = TLSNamedGroupFFDHE2048) or
       (Groups[i] = TLSNamedGroupFFDHE3072) or
       (Groups[i] = TLSNamedGroupFFDHE4096);
@@ -1031,6 +1035,75 @@ begin
   finally
     T.Free;
   end;
+end;
+
+{ ==================================================================== }
+{ RSA signature bytes                                                  }
+{ ==================================================================== }
+
+procedure TTLSTests.TestRSASignatureBytesPaddedToModulus;
+var
+  Sig: TBN;
+  B: TBytes;
+begin
+  Sig := TBN.FromBytes(HexToBytes('0102'), True);
+  try
+    { A minimal signature value is left-padded with zero bytes: TLS carries
+      an RSA signature as an opaque vector the size of the modulus
+      (RFC 5246, 7.4.3). }
+    B := TLS12RSASignatureBytes(Sig, 4);
+    AssertEquals('signature padded to modulus length', 4, Length(B));
+    AssertEquals('padded signature bytes', '00000102', BytesToHex(B));
+  finally
+    Sig.Free;
+  end;
+end;
+
+procedure TTLSTests.TestRSASignatureBytesRejectsWrongLength;
+var
+  Sig: TBN;
+  Failed: Boolean;
+begin
+  { A value that already fills the modulus is passed through unchanged. }
+  Sig := TBN.FromBytes(HexToBytes('01020304'), True);
+  try
+    AssertEquals('full-size signature unchanged', '01020304',
+      BytesToHex(TLS12RSASignatureBytes(Sig, 4)));
+
+    Failed := False;
+    try
+      TLS12RSASignatureBytes(Sig, 3);
+    except
+      on E: ETLS12Error do
+        Failed := True;
+    end;
+    AssertTrue('signature longer than the modulus → ETLS12Error', Failed);
+  finally
+    Sig.Free;
+  end;
+
+  Sig := TBN.FromQWord(1);
+  try
+    Failed := False;
+    try
+      TLS12RSASignatureBytes(Sig, 0);
+    except
+      on E: ETLS12Error do
+        Failed := True;
+    end;
+    AssertTrue('zero modulus length → ETLS12Error', Failed);
+  finally
+    Sig.Free;
+  end;
+
+  Failed := False;
+  try
+    TLS12RSASignatureBytes(nil, 4);
+  except
+    on E: ETLS12Error do
+      Failed := True;
+  end;
+  AssertTrue('nil signature → ETLS12Error', Failed);
 end;
 
 initialization

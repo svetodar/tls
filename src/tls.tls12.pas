@@ -332,8 +332,15 @@ type
 
   { --- ServerKeyExchange (RFC 5246, 7.4.3; RFC 4492, 5.4) --- }
 
-  {Key exchange algorithm used in ServerKeyExchange.}
-  TTLSKeyExchangeAlgorithm = (keaUnknown, keaECDHE, keaDHE);
+  {Key exchange algorithm used in ServerKeyExchange. keaRSA marks the
+    static-RSA key transport suites (recognised for diagnostics; not
+    supported, see TLS12CipherSuiteSupported).}
+  TTLSKeyExchangeAlgorithm = (keaUnknown, keaECDHE, keaDHE, keaRSA);
+
+  {Certificate authentication type implied by a cipher suite: the server
+    certificate carries either an RSA (PKCS#1 v1.5) or an ECDSA key
+    (RFC 5246 A.5/A.6, RFC 4492 A.5).}
+  TTLS12AuthKind = (akUnknown, akRSA, akECDSA);
 
   {Parsed ServerKeyExchange message.
     For ECDHE, CurveType/NamedCurve/ECDHEPublicKey are filled; for DHE —
@@ -356,11 +363,14 @@ type
 
   { --- ClientKeyExchange (RFC 5246, 7.4.7; RFC 4492, 5.7) --- }
 
-  {Client ephemeral key pair for ECDHE (RFC 4492, 5.4/5.7).
-    NIST P-256 (secp256r1) and P-384 (secp384r1) are supported.
-    The public point is encoded in SEC 1 uncompressed (0x04 || X || Y),
-    and in ClientKeyExchange — as ECPoint opaque<1..2^8-1>.}
-  TTLS12ECDHEClientKey = class
+  {Ephemeral ECDHE key pair (RFC 4492, 5.4/5.7). The object is role-neutral:
+    it generates a key pair for a named curve and either peer uses it — the
+    client builds the ClientKeyExchange body from it and the server builds
+    ServerECDHParams and accepts the client point with it. NIST P-256
+    (secp256r1) and P-384 (secp384r1) are supported. The public point is
+    encoded in SEC 1 uncompressed form (0x04 || X || Y) and wrapped as
+    ECPoint opaque<1..2^8-1>.}
+  TTLS12ECDHEKey = class
   private
     FNamedGroup: TTLSNamedGroup;
     FCurve: TECCurve;
@@ -372,39 +382,78 @@ type
     class function IsSupportedGroup(ANamedGroup: TTLSNamedGroup): Boolean;
     {Size of curve coordinate/field in bytes (32 for P-256, 48 for P-384).}
     class function FieldSize(ANamedGroup: TTLSNamedGroup): Integer;
-    {Client public point (SEC 1, uncompressed).}
+    {Local public point in SEC 1 uncompressed form (0x04 || X || Y).}
     function PublicPoint: TBytes;
-    {ClientKeyExchange body: ECPoint(1) || 0x04 || X || Y.}
+    {Role-neutral ECPoint field: opaque<1..2^8-1> || 0x04 || X || Y.
+      The client sends it as the whole ClientKeyExchange body; the server
+      puts it after curve_type || named_curve in ServerECDHParams
+      (RFC 4492, 5.4).}
+    function KeyExchangeBody: TBytes;
+    {Same as KeyExchangeBody; retained for the client-side API spelling.}
     function ClientKeyExchangeBody: TBytes;
     {Premaster secret = X-coordinate of the shared point, padded with leading
-      zeros to the field size (RFC 4492, 5.10). Error if the server point
-      does not lie on the curve or is the point at infinity.}
-    function PremasterSecret(const AServerPublicPoint: TBytes): TBytes;
+      zeros to the field size (RFC 4492, 5.10). Error if the peer point does
+      not lie on the curve or is the point at infinity.}
+    function PremasterSecret(const APeerPublicPoint: TBytes): TBytes;
     property NamedGroup: TTLSNamedGroup read FNamedGroup;
     property Curve: TECCurve read FCurve;
     property KeyPair: TECKeypair read FKeyPair;
   end;
+  {Client-side name of TTLS12ECDHEKey; kept for source compatibility.}
+  TTLS12ECDHEClientKey = TTLS12ECDHEKey;
 
-  {Client ephemeral key for DHE (RFC 5246, 7.4.7.1/8.1.2).
-    Initialized with server parameters (p, g) and generates Yc.}
-  TTLS12DHEClientKey = class
+  {Ephemeral DHE key pair (RFC 5246, 7.4.7.1/8.1.2). The object is
+    role-neutral: the client initialises it from the peer parameters
+    (dh_p, dh_g) received in ServerKeyExchange and sends dh_Yc, while the
+    server creates it from a named group with Create(ANamedGroup) and sends
+    dh_p, dh_g and dh_Ys. Both sides keep the public value padded with
+    leading zeros to the length of dh_p (as OpenSSL does) and derive the
+    premaster secret as the shared secret with leading zero bytes stripped
+    (RFC 5246, 8.1.2; OpenSSL DH_compute_key compatible).
+
+    TLS 1.2 always transmits the DHE parameters explicitly, so the named
+    group only selects the modulus size; the prime comes from the built-in
+    MODP groups in tls.dh. Groups without a built-in prime are rejected.}
+  TTLS12DHEKey = class
   private
     FKey: TDHKey;
     FPrimeLen: Integer;
+    FNamedGroup: TTLSNamedGroup;
   public
-    constructor Create;
+    {Empty key: call InitFromParams before use (client side).}
+    constructor Create; overload;
+    {Generates a key pair for a named group: the prime and the generator
+      come from the built-in groups, the private exponent from tls.rand.}
+    constructor Create(ANamedGroup: TTLSNamedGroup); overload;
     destructor Destroy; override;
-    {Sets server p and g and generates the private key and Yc.}
+    {Whether the group has a built-in prime (FFDHE2048 / FFDHE3072).}
+    class function IsSupportedGroup(ANamedGroup: TTLSNamedGroup): Boolean;
+    {Sets the peer's p and g and generates the private key and public value.}
+    procedure InitFromParams(const APrime, AGenerator: TBytes);
+    {Same as InitFromParams; retained for the client-side API spelling.}
     procedure InitFromServerParams(const APrime, AGenerator: TBytes);
-    {Public value Yc, padded with leading zeros to the length of p.}
+    {dh_p in minimal big-endian form, for ServerKeyExchange.}
+    function Prime: TBytes;
+    {dh_g in minimal big-endian form, for ServerKeyExchange.}
+    function Generator: TBytes;
+    {Public value dh_Y, padded with leading zeros to the length of dh_p.}
     function PublicKey: TBytes;
-    {ClientKeyExchange body: DH_Yc(2) || Yc.}
+    {Role-neutral DH_Y field: DH_Y(2) || value. The client sends it as the
+      whole ClientKeyExchange body; the server places it after dh_p and dh_g
+      in ServerKeyExchange (RFC 5246, 7.4.7.1).}
+    function KeyExchangeBody: TBytes;
+    {Same as KeyExchangeBody; retained for the client-side API spelling.}
     function ClientKeyExchangeBody: TBytes;
-    {Premaster secret = Ys^priv mod p with leading zero
+    {Premaster secret = peer_Y^priv mod p with leading zero
       bytes stripped (RFC 5246, 8.1.2; compatible with OpenSSL DH_compute_key).}
-    function PremasterSecret(const AServerPublic: TBytes): TBytes;
+    function PremasterSecret(const APeerPublic: TBytes): TBytes;
     property Key: TDHKey read FKey;
+    property NamedGroup: TTLSNamedGroup read FNamedGroup;
+    {Length of dh_p in bytes (0 while the key is uninitialised).}
+    property PrimeLength: Integer read FPrimeLen;
   end;
+  {Client-side name of TTLS12DHEKey; kept for source compatibility.}
+  TTLS12DHEClientKey = TTLS12DHEKey;
 
   {Parsed certificate chain from the TLS Certificate message
     (RFC 5246, 7.4.2). Stores certificates from leaf (index 0) to root and
@@ -732,6 +781,13 @@ function EncodeTLSHandshakeHeader(AType: TTLSHandshakeType;
 {Parses the 4-byte handshake message header.}
 function DecodeTLSHandshakeHeader(const AData: TBytes): TTLSHandshakeHeader;
 
+{--- Message assembly helpers: big-endian length prefixes ------------ }
+
+{Appends a 3-byte big-endian value (a 24-bit length, e.g. the Certificate
+  list length, RFC 5246, 7.4.2) to the buffer A. AValue above 2^24-1
+  raises ETLS12Error.}
+function TLSBufTriple(const A: TBytes; AValue: LongWord): TBytes;
+
 {--- Handshake: building and parsing a single message -------------------- }
 
 {Builds a handshake message: header + body.}
@@ -797,6 +853,14 @@ function TLS12DefaultCipherSuites: TTLSCipherSuites;
   (including TLS_RSA_WITH_* / TLS_ECDHE_*_CBC_*) are intentionally NOT supported. }
 function TLS12CipherSuiteSupported(ASuite: TTLSCipherSuite): Boolean;
 
+{Key exchange algorithm and certificate authentication type named by a
+  cipher suite (RFC 5246 A.5/A.6, RFC 4492 A.5, RFC 5288, RFC 7905). Covers
+  both the supported ECDHE/DHE + AEAD suites and the recognised-but-rejected
+  CBC/static-RSA ones, so the server can report precisely why it refuses an
+  offer. An unknown suite raises ETLS12Error. }
+procedure TLS12CipherSuiteKeyExchange(ASuite: TTLSCipherSuite;
+  out AKeyExchange: TTLSKeyExchangeAlgorithm; out AAuthKind: TTLS12AuthKind);
+
 {' AEAD record-layer mode for a supported suite. Unsupported
   suite (incl. CBC/static-RSA) → ETLS12Error. '}
 function TLS12CipherSuiteAEADMode(ASuite: TTLSCipherSuite): TTLSAEADMode;
@@ -818,6 +882,11 @@ function BuildTLS12ClientHelloOptions(const AServerName: string;
 
 { server_name (SNI, RFC 6066): HostName, name_type = host_name. }
 function EncodeTLSServerNameExtension(const AHostName: string): TTLSExtension;
+
+{ server_name acknowledgement (RFC 6066, 3): an empty server_name
+  extension in ServerHello, confirming that the server used the name
+  sent by the client. }
+function EncodeTLSEmptyServerNameExtension: TTLSExtension;
 
 { supported_groups / elliptic_curves (RFC 4492/7919). }
 function EncodeTLSSupportedGroupsExtension(
@@ -928,12 +997,35 @@ function TLS12SignatureSchemeSupported(AScheme: TTLSSignatureScheme): Boolean;
   supported. For RSA sets the verification hash (VerifyDataSignature). }
 function TLS12SignatureSchemeX509OID(AScheme: TTLSSignatureScheme): string;
 
+{Digest algorithm OID of the hash of a signature scheme — the OID a PKCS#1
+  v1.5 DigestInfo carries (RFC 8017, 9.2), as opposed to the
+  sha*WithRSAEncryption OID returned by TLS12SignatureSchemeX509OID:
+  SHA-256 → 2.16.840.1.101.3.4.2.1, SHA-384 → 2.16.840.1.101.3.4.2.2,
+  SHA-512 → 2.16.840.1.101.3.4.2.3. FPC's OID writer encodes every byte value
+  of the last arc, so these are the exact bytes of the NIST hash OIDs.
+  An unsupported scheme → ETLS12Error.}
+function TLS12SignatureSchemeDigestOID(AScheme: TTLSSignatureScheme): string;
+
 {Signature scheme key algorithm: 1 — RSA, 3 — ECDSA (low byte of the scheme,
   RFC 5246, 7.4.1.4.1); 0 — unknown. }
 function TLS12SignatureSchemeKeyAlgorithm(AScheme: TTLSSignatureScheme): Byte;
 
 {Human-readable signature scheme name (for diagnostics/logs). }
 function TLS12SignatureSchemeName(AScheme: TTLSSignatureScheme): string;
+
+{Hash of the signature scheme (RFC 5246, 7.4.1.4.1; RFC 5246, A.7):
+  SHA-256 for *_sha256, SHA-384 for *_sha384, SHA-512 for *_sha512.
+  Unsupported scheme → ETLS12Error.}
+function TLS12SignatureSchemeHashKind(
+  AScheme: TTLSSignatureScheme): THashKind;
+
+{Converts an RSA signature value (e.g. the output of TRSAKey.SignPKCS1v15)
+  to its wire form: the big-endian value left-padded with zero bytes to the
+  RSA modulus length, because TLS carries an RSA signature as an opaque
+  vector the size of the modulus (RFC 5246, 7.4.3). AModulusLen must be
+  positive; a nil value or a value that does not fit raises ETLS12Error.}
+function TLS12RSASignatureBytes(const ASignature: TBN;
+  AModulusLen: Integer): TBytes;
 
 {Verifies the signature of arbitrary data with the certificate's public key
   ACert using TLS scheme AScheme. False — empty data/signature, key type
@@ -1808,6 +1900,17 @@ begin
   Result := TLSBufByte(Result, Byte(W and $FF));
 end;
 
+{ Append 3 bytes big-endian (24-bit length). }
+function TLSBufTriple(const A: TBytes; AValue: LongWord): TBytes;
+begin
+  if AValue > LongWord(TLSHandshakeMaxLength) then
+    raise ETLS12Error.CreateFmt(
+      'TLS: 24-bit length %u does not fit into 3 bytes', [AValue]);
+  Result := TLSBufByte(A, Byte((AValue shr 16) and $FF));
+  Result := TLSBufByte(Result, Byte((AValue shr 8) and $FF));
+  Result := TLSBufByte(Result, Byte(AValue and $FF));
+end;
+
 { Read 2 bytes big-endian (bounds checked by caller). }
 function TLSReadWordAt(const AData: TBytes; AOffset: Integer): Word;
 begin
@@ -1928,6 +2031,57 @@ begin
   end;
 end;
 
+procedure TLS12CipherSuiteKeyExchange(ASuite: TTLSCipherSuite;
+  out AKeyExchange: TTLSKeyExchangeAlgorithm; out AAuthKind: TTLS12AuthKind);
+begin
+  AKeyExchange := keaUnknown;
+  AAuthKind := akUnknown;
+  case ASuite of
+    TLSCipherECDHE_ECDSA_AES128GCM_SHA256,
+    TLSCipherECDHE_ECDSA_AES256GCM_SHA384,
+    TLSCipherECDHE_ECDSA_CHACHA20POLY1305_SHA256,
+    TLSCipherECDHE_ECDSA_AES128CBC_SHA,
+    TLSCipherECDHE_ECDSA_AES256CBC_SHA:
+    begin
+      AKeyExchange := keaECDHE;
+      AAuthKind := akECDSA;
+    end;
+    TLSCipherECDHE_RSA_AES128GCM_SHA256,
+    TLSCipherECDHE_RSA_AES256GCM_SHA384,
+    TLSCipherECDHE_RSA_CHACHA20POLY1305_SHA256,
+    TLSCipherECDHE_RSA_AES128CBC_SHA,
+    TLSCipherECDHE_RSA_AES256CBC_SHA:
+    begin
+      AKeyExchange := keaECDHE;
+      AAuthKind := akRSA;
+    end;
+    TLSCipherDHE_RSA_AES128GCM_SHA256,
+    TLSCipherDHE_RSA_AES256GCM_SHA384,
+    TLSCipherDHE_RSA_AES128CBC_SHA,
+    TLSCipherDHE_RSA_AES256CBC_SHA:
+    begin
+      AKeyExchange := keaDHE;
+      AAuthKind := akRSA;
+    end;
+    TLSCipherRSA_AES128GCM_SHA256,
+    TLSCipherRSA_AES256GCM_SHA384,
+    TLSCipherRSA_3DES_EDE_CBC_SHA,
+    TLSCipherRSA_RC4_128_SHA,
+    TLSCipherRSA_AES128CBC_SHA,
+    TLSCipherRSA_AES256CBC_SHA,
+    TLSCipherRSA_AES128CBC_SHA256,
+    TLSCipherRSA_AES256CBC_SHA256:
+    begin
+      AKeyExchange := keaRSA;
+      AAuthKind := akRSA;
+    end;
+  else
+    raise ETLS12Error.CreateFmt(
+      'TLS 1.2: cipher suite 0x%.4X is unknown: cannot derive its key ' +
+      'exchange and authentication type', [ASuite]);
+  end;
+end;
+
 function TLS12CipherSuiteAEADMode(ASuite: TTLSCipherSuite): TTLSAEADMode;
 begin
   case ASuite of
@@ -1964,7 +2118,7 @@ end;
   actually complete, otherwise a server that prefers an unimplemented
   group (typically X25519) picks it and the handshake dies with
   'TLS ECDHE: unsupported group 0x001D'. ECDHE is implemented only for
-  P-256/P-384 (see TTLS12ECDHEClientKey.IsSupportedGroup); the FFDHE
+  P-256/P-384 (see TTLS12ECDHEKey.IsSupportedGroup); the FFDHE
   groups are fine because DHE reads the explicit dh_p/dh_g sent in
   ServerKeyExchange and does not depend on the advertised group. }
 function TLS12DefaultSupportedGroups: TTLSNamedGroups;
@@ -2038,6 +2192,12 @@ begin
   Data := TLSBufBytes(Data, Entry);
   Result.ExtType := TLSExtServerName;
   Result.Data := Data;
+end;
+
+function EncodeTLSEmptyServerNameExtension: TTLSExtension;
+begin
+  Result.ExtType := TLSExtServerName;
+  Result.Data := nil;
 end;
 
 function EncodeTLSSupportedGroupsExtension(
@@ -2770,16 +2930,16 @@ begin
   Result := True;
 end;
 
-{ --- TTLS12ECDHEClientKey -------------------------------------------- }
+{ --- TTLS12ECDHEKey --------------------------------------------------- }
 
-class function TTLS12ECDHEClientKey.IsSupportedGroup(
+class function TTLS12ECDHEKey.IsSupportedGroup(
   ANamedGroup: TTLSNamedGroup): Boolean;
 begin
   Result := (ANamedGroup = TLSNamedGroupSecp256r1) or
     (ANamedGroup = TLSNamedGroupSecp384r1);
 end;
 
-class function TTLS12ECDHEClientKey.FieldSize(
+class function TTLS12ECDHEKey.FieldSize(
   ANamedGroup: TTLSNamedGroup): Integer;
 begin
   case ANamedGroup of
@@ -2790,7 +2950,7 @@ begin
   end;
 end;
 
-constructor TTLS12ECDHEClientKey.Create(ANamedGroup: TTLSNamedGroup);
+constructor TTLS12ECDHEKey.Create(ANamedGroup: TTLSNamedGroup);
 begin
   inherited Create;
   if not IsSupportedGroup(ANamedGroup) then
@@ -2806,7 +2966,7 @@ begin
   FKeyPair := GenerateKeyPair(FCurve);
 end;
 
-destructor TTLS12ECDHEClientKey.Destroy;
+destructor TTLS12ECDHEKey.Destroy;
 begin
   if FKeyPair <> nil then
     FKeyPair.Free;
@@ -2815,36 +2975,41 @@ begin
   inherited;
 end;
 
-function TTLS12ECDHEClientKey.PublicPoint: TBytes;
+function TTLS12ECDHEKey.PublicPoint: TBytes;
 begin
   Result := EncodePoint(FCurve, FKeyPair.PublicKey);
 end;
 
-function TTLS12ECDHEClientKey.ClientKeyExchangeBody: TBytes;
+function TTLS12ECDHEKey.KeyExchangeBody: TBytes;
 begin
   Result := BuildTLS12ECDHEClientKeyExchangeBody(PublicPoint);
 end;
 
-function TTLS12ECDHEClientKey.PremasterSecret(
-  const AServerPublicPoint: TBytes): TBytes;
+function TTLS12ECDHEKey.ClientKeyExchangeBody: TBytes;
+begin
+  Result := KeyExchangeBody;
+end;
+
+function TTLS12ECDHEKey.PremasterSecret(
+  const APeerPublicPoint: TBytes): TBytes;
 var
   PeerPoint, Shared: TECPoint;
 begin
-  if Length(AServerPublicPoint) = 0 then
-    raise ETLS12Error.Create('TLS ECDHE: empty server point');
+  if Length(APeerPublicPoint) = 0 then
+    raise ETLS12Error.Create('TLS ECDHE: empty peer point');
   try
-    PeerPoint := DecodePoint(FCurve, AServerPublicPoint);
+    PeerPoint := DecodePoint(FCurve, APeerPublicPoint);
   except
     on E: EBNError do
       raise ETLS12Error.Create(
-        'TLS ECDHE: failed to parse server point: ' + E.Message);
+        'TLS ECDHE: failed to parse peer point: ' + E.Message);
   end;
   try
     if PeerPoint.Infinity then
-      raise ETLS12Error.Create('TLS ECDHE: server point at infinity');
+      raise ETLS12Error.Create('TLS ECDHE: peer point at infinity');
     if not IsOnCurve(FCurve, PeerPoint) then
       raise ETLS12Error.Create(
-        'TLS ECDHE: server point is not on the curve');
+        'TLS ECDHE: peer point is not on the curve');
     Shared := ComputeSharedSecret(FCurve, FKeyPair.PrivateKey, PeerPoint);
     try
       if Shared.Infinity then
@@ -2862,24 +3027,62 @@ begin
   end;
 end;
 
-{ --- TTLS12DHEClientKey ---------------------------------------------- }
+{ --- TTLS12DHEKey ----------------------------------------------------- }
 
-constructor TTLS12DHEClientKey.Create;
+class function TTLS12DHEKey.IsSupportedGroup(
+  ANamedGroup: TTLSNamedGroup): Boolean;
+begin
+  Result := (ANamedGroup = TLSNamedGroupFFDHE2048) or
+    (ANamedGroup = TLSNamedGroupFFDHE3072);
+end;
+
+constructor TTLS12DHEKey.Create;
 begin
   inherited Create;
   FKey := TDHKey.Create;
   FPrimeLen := 0;
+  FNamedGroup := 0;
 end;
 
-destructor TTLS12DHEClientKey.Destroy;
+constructor TTLS12DHEKey.Create(ANamedGroup: TTLSNamedGroup);
+var
+  Src: TDHKey;
+begin
+  inherited Create;
+  { Allocated before any raise, so Destroy can release it if creation fails. }
+  FKey := TDHKey.Create;
+  FPrimeLen := 0;
+  FNamedGroup := ANamedGroup;
+  if not IsSupportedGroup(ANamedGroup) then
+    raise ETLS12Error.CreateFmt('TLS DHE: unsupported group 0x%.4x',
+      [ANamedGroup]);
+  { The built-in MODP group of the same size: TLS 1.2 transmits dh_p/dh_g
+    explicitly, so the named group only selects the modulus size. }
+  if ANamedGroup = TLSNamedGroupFFDHE2048 then
+    Src := Group2048
+  else
+    Src := Group3072;
+  try
+    FPrimeLen := (Src.P.BitLength + 7) div 8;
+    { Adopt the parameters instead of copying them. }
+    FKey.P := Src.P;
+    FKey.G := Src.G;
+    Src.P := nil;
+    Src.G := nil;
+  finally
+    Src.Free;
+  end;
+  FKey.Generate;
+end;
+
+destructor TTLS12DHEKey.Destroy;
 begin
   if FKey <> nil then
     FKey.Free;
   inherited;
 end;
 
-procedure TTLS12DHEClientKey.InitFromServerParams(const APrime,
-  AGenerator: TBytes);
+procedure TTLS12DHEKey.InitFromParams(const APrime, AGenerator: TBytes);
 begin
   if Length(APrime) < 2 then
     raise ETLS12Error.Create('TLS DHE: empty/truncated dh_p');
@@ -2894,35 +3097,62 @@ begin
   FPrimeLen := (FKey.P.BitLength + 7) div 8;
   if FPrimeLen = 0 then
     raise ETLS12Error.Create('TLS DHE: zero dh_p');
+  { Explicit parameters, not a named group. }
+  FNamedGroup := 0;
   FKey.Generate;
 end;
 
-function TTLS12DHEClientKey.PublicKey: TBytes;
+procedure TTLS12DHEKey.InitFromServerParams(const APrime,
+  AGenerator: TBytes);
+begin
+  InitFromParams(APrime, AGenerator);
+end;
+
+function TTLS12DHEKey.Prime: TBytes;
+begin
+  if FKey.P = nil then
+    raise ETLS12Error.Create('TLS DHE: key not initialized');
+  Result := FKey.P.ToBytes(True);
+end;
+
+function TTLS12DHEKey.Generator: TBytes;
+begin
+  if FKey.G = nil then
+    raise ETLS12Error.Create('TLS DHE: key not initialized');
+  Result := FKey.G.ToBytes(True);
+end;
+
+function TTLS12DHEKey.PublicKey: TBytes;
 begin
   if FKey.Pub = nil then
     raise ETLS12Error.Create('TLS DHE: key not initialized');
-  { Compatibility (OpenSSL): Yc is padded with leading zeros to the length of p. }
+  { Compatibility (OpenSSL): dh_Y is padded with leading zeros to the length of p. }
   Result := TLS12PadLeft(FKey.Pub.ToBytes(True), FPrimeLen);
 end;
 
-function TTLS12DHEClientKey.ClientKeyExchangeBody: TBytes;
+function TTLS12DHEKey.KeyExchangeBody: TBytes;
 begin
   Result := BuildTLS12DHEClientKeyExchangeBody(PublicKey);
 end;
 
-function TTLS12DHEClientKey.PremasterSecret(
-  const AServerPublic: TBytes): TBytes;
+function TTLS12DHEKey.ClientKeyExchangeBody: TBytes;
+begin
+  Result := KeyExchangeBody;
+end;
+
+function TTLS12DHEKey.PremasterSecret(
+  const APeerPublic: TBytes): TBytes;
 var
   PeerPub, Secret, One, Pm1: TBN;
 begin
   if (FKey.P = nil) or (FKey.Priv = nil) then
     raise ETLS12Error.Create('TLS DHE: key not initialized');
-  if Length(AServerPublic) = 0 then
-    raise ETLS12Error.Create('TLS DHE: empty server Ys');
-  PeerPub := TBN.FromBytes(AServerPublic, True);
+  if Length(APeerPublic) = 0 then
+    raise ETLS12Error.Create('TLS DHE: empty peer dh_Y');
+  PeerPub := TBN.FromBytes(APeerPublic, True);
   try
     if not FKey.ValidatePeerPub(PeerPub) then
-      raise ETLS12Error.Create('TLS DHE: server Ys out of range [2, p-2]');
+      raise ETLS12Error.Create('TLS DHE: peer dh_Y out of range [2, p-2]');
     Secret := FKey.ComputeSecret(PeerPub);
     try
       One := TBN.FromQWord(1);
@@ -3004,6 +3234,23 @@ begin
   end;
 end;
 
+function TLS12SignatureSchemeDigestOID(AScheme: TTLSSignatureScheme): string;
+begin
+  { A PKCS#1 v1.5 DigestInfo names the hash algorithm, not the signature
+    algorithm: OpenSSL writes id-sha256 (2.16.840.1.101.3.4.2.1) inside the
+    DigestInfo of a sha256WithRSAEncryption signature and rejects the same
+    signature when that arc is missing. }
+  case TLS12SignatureSchemeHashKind(AScheme) of
+    hkSHA256: Result := '2.16.840.1.101.3.4.2.1';
+    hkSHA384: Result := '2.16.840.1.101.3.4.2.2';
+    hkSHA512: Result := '2.16.840.1.101.3.4.2.3';
+  else
+    raise ETLS12Error.CreateFmt(
+      'TLS signature scheme %s: unsupported digest algorithm',
+      [TLS12SignatureSchemeName(AScheme)]);
+  end;
+end;
+
 function TLS12SignatureSchemeSupported(AScheme: TTLSSignatureScheme): Boolean;
 begin
   Result := TLS12SignatureSchemeX509OID(AScheme) <> '';
@@ -3025,6 +3272,38 @@ begin
   else
     Result := Format('unknown_signature_scheme(0x%.4x)', [AScheme]);
   end;
+end;
+
+function TLS12SignatureSchemeHashKind(
+  AScheme: TTLSSignatureScheme): THashKind;
+begin
+  case AScheme of
+    TLSSigRSA_PKCS1_SHA256, TLSSigRSA_PSS_RSAE_SHA256,
+    TLSSigECDSA_Secp256r1_SHA256:
+      Result := hkSHA256;
+    TLSSigRSA_PKCS1_SHA384, TLSSigRSA_PSS_RSAE_SHA384,
+    TLSSigECDSA_Secp384r1_SHA384:
+      Result := hkSHA384;
+    TLSSigRSA_PKCS1_SHA512, TLSSigRSA_PSS_RSAE_SHA512,
+    TLSSigECDSA_Secp521r1_SHA512:
+      Result := hkSHA512;
+  else
+    raise ETLS12Error.CreateFmt(
+      'TLS signature scheme %s: unsupported hash',
+      [TLS12SignatureSchemeName(AScheme)]);
+  end;
+end;
+
+function TLS12RSASignatureBytes(const ASignature: TBN;
+  AModulusLen: Integer): TBytes;
+begin
+  if ASignature = nil then
+    raise ETLS12Error.Create('TLS RSA signature: empty value');
+  if AModulusLen <= 0 then
+    raise ETLS12Error.Create('TLS RSA signature: invalid modulus length');
+  { TBN.ToBytes(True) returns the minimal big-endian form, which may be
+    shorter than the modulus when the signature has leading zero bytes. }
+  Result := TLS12PadLeft(ASignature.ToBytes(True), AModulusLen);
 end;
 
 function VerifyTLS12Signature(const ACert: TX509Cert;
@@ -3581,7 +3860,7 @@ var
   SKE: TTLSServerKeyExchange;
   HasCert, HasSKE: Boolean;
   VR: TVerifyResult;
-  EKey: TTLS12ECDHEClientKey;
+  EKey: TTLS12ECDHEKey;
   DKey: TTLS12DHEClientKey;
   KB: TTLS12KeyBlock;
   Rec: TTLSRecord;
@@ -3640,9 +3919,9 @@ begin
   Premaster := nil;
   if SKE.Algorithm = keaECDHE then
   begin
-    EKey := TTLS12ECDHEClientKey.Create(SKE.NamedCurve);
+    EKey := TTLS12ECDHEKey.Create(SKE.NamedCurve);
     try
-      CKEBody := EKey.ClientKeyExchangeBody;
+      CKEBody := EKey.KeyExchangeBody;
       WriteTLSHandshakeMessage(FTransport, htClientKeyExchange, CKEBody);
       FBuffer.AppendTranscript(htClientKeyExchange, CKEBody);
       Premaster := EKey.PremasterSecret(SKE.ECDHEPublicKey);
@@ -3697,7 +3976,12 @@ begin
   WriteTLS12ChangeCipherSpec(FTransport);
   Frag := TLSAEADEncryptFragment(FAEADMode, FClientWriteKey,
     FClientWriteIV, QWord(0), ctHandshake, TLS12Version, FinMsg);
-  WriteTLSRecord(FTransport, ctHandshake, Frag);
+  {An AEAD fragment carries the ciphertext plus the explicit nonce and the
+    tag, so its limit is the ciphertext one (2^14+2048, RFC 5246, 6.2.3),
+    not the 2^14 plaintext limit: a maximum-size Finished fragment would
+    otherwise be refused.}
+  WriteTLSRecord(FTransport, ctHandshake, Frag, TLS12Version,
+    TLSRecordMaxCiphertext);
   Inc(FClientSeq);
 
   { --- Server CCS + Finished (encrypted) --- }
@@ -3762,7 +4046,10 @@ begin
     Move(AData[Offset], Part[0], Chunk);
     Frag := TLSAEADEncryptFragment(FAEADMode, FClientWriteKey,
       FClientWriteIV, FClientSeq, ctApplicationData, TLS12Version, Part);
-    WriteTLSRecord(FTransport, ctApplicationData, Frag);
+    {A full 2^14-byte fragment grows by the AEAD overhead, so the record is
+      checked against the ciphertext limit (RFC 5246, 6.2.3).}
+    WriteTLSRecord(FTransport, ctApplicationData, Frag, TLS12Version,
+      TLSRecordMaxCiphertext);
     Inc(FClientSeq);
     Inc(Offset, Chunk);
   end;

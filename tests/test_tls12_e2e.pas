@@ -84,7 +84,7 @@ var
   Store: TCertStore;
   CaCert: TX509Cert;
   VR: TVerifyResult;
-  EKey: TTLS12ECDHEClientKey;
+  EKey: TTLS12ECDHEKey;
   KB: TTLS12KeyBlock;
   HashKind: THashKind;
   Mode: TTLSAEADMode;
@@ -143,7 +143,7 @@ begin
       raise ETLS12Error.Create('ServerKeyExchange signature is invalid');
 
     { ClientKeyExchange (ECDHE) and premaster secret. }
-    EKey := TTLS12ECDHEClientKey.Create(SKE.NamedCurve);
+    EKey := TTLS12ECDHEKey.Create(SKE.NamedCurve);
     try
       CKEBody := EKey.ClientKeyExchangeBody;
       WriteTLSHandshakeMessage(ATransport, htClientKeyExchange, CKEBody);

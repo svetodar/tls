@@ -5,9 +5,9 @@ program testrunner;
 {$mode objfpc}{$H+}
 
 uses
-  {The in-memory server handshake tests run a client and a server against
-    each other in two threads, so the RTL must be thread-aware; on Unix
-    that unit is cthreads and it has to come first.}
+  {The in-memory server handshake tests run TTLS12Client and TTLS12Server
+    against each other in two threads, so the RTL must be thread-aware; on
+    Unix that unit is cthreads and it has to come first.}
   {$IFDEF UNIX}cthreads,{$ENDIF}
   consoletestrunner,
   test_bn,
@@ -25,6 +25,7 @@ uses
   test_privkey,
   test_tls12,
   test_tls13,
+  test_tls12server,
   test_tls13server,
   test_tls12_e2e,
   test_tls13_e2e,

@@ -120,9 +120,12 @@ $(EXAMPLEAPP): $(SOURCES)
 	$(FPC) $(FPCFLAGS) -FU$(BUILD)/example -FE$(BIN) examples/https_client.pas
 
 # Fail if any library or example unit pulls in the FPC OpenSSL bindings.
+# A uses clause may start on the "uses" line itself or on the following ones,
+# so the keyword is matched both with trailing whitespace and at end of line;
+# the scan then runs to the closing semicolon.
 check-no-openssl:
 	@for f in $(SOURCES) examples/*.pas; do \
-	  awk '/^[ \t]*uses[ \t]/{u=1} u{print FILENAME":"FNR":"$$0} u&&/;/{u=0}' "$$f"; \
+	  awk '/^[ \t]*uses([ \t]|$$)/{u=1} u{print FILENAME":"FNR":"$$0} u&&/;/{u=0}' "$$f"; \
 	done | grep -iE '\b(openssl|opensslsockets|fpopenssl)\b' \
 	  && { echo "ERROR: OpenSSL unit referenced in a uses clause"; exit 1; } \
 	  || echo "OK: no OpenSSL unit references"
@@ -146,11 +149,13 @@ $(LEAKAPP): $(TESTUNITS) $(TESTS)/testrunner.lpr $(SOURCES) | check-roots-file
 # "--suite=" value it is given, so each suite gets its own invocation.
 # TCertVerifyTests covers the certificate path, TPrivKeyTests the server key
 # import paths (PKCS#1, PKCS#8, SEC1, PEM and DER, plus the refusal paths),
+# TTLS12ServerTests the TLS 1.2 handshake, record and shutdown paths and
 # TTLS13ServerTests the TLS 1.3 handshake, record and TLS 1.2 fallback paths.
 # A failing suite exits non-zero and stops the target.
 leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TCertVerifyTests --format=plain
 	$(LEAKAPP) --suite=TPrivKeyTests --format=plain
+	$(LEAKAPP) --suite=TTLS12ServerTests --format=plain
 	$(LEAKAPP) --suite=TTLS13ServerTests --format=plain
 
 # Regenerate certificate and DER fixtures. Requires `openssl` and `python3`.

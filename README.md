@@ -20,7 +20,7 @@ The library targets **FPC 3.2.2** and is written in plain Object Pascal
 | E | integration: TLS socket layer, drop-in replacement for OpenSSL | done |
 | F | TLS 1.3 client (1-RTT, AEAD, HKDF, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server (1.2 and 1.3): key import, handshake builders, listener | planned — `docs/plan-server.md` |
+| H | TLS server: key import (21), TLS 1.2 server core (22), TLS 1.3 server (23), listener (24) | in progress — `docs/plan-server.md`: tasks 21, 22 and 23 done |
 
 TLS 1.2 and TLS 1.3 currently interoperate end to end with a real TLS
 server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
@@ -28,14 +28,19 @@ server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
 `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256` (ECDSA or
 RSA-PSS CertificateVerify), with the X25519, secp256r1 and secp384r1
 groups. A complete HTTPS client can be built on top of the library without
-system OpenSSL (see `examples/https_client.pas`). A server side for both
-versions is planned as milestone H (`docs/plan-server.md`). Renegotiation,
-TLS 1.0/1.1, CBC suites and static-RSA key exchange are intentionally out of
-scope, as are PSK resumption, 0-RTT, `NewSessionTicket`/`KeyUpdate`,
-HelloRetryRequest, mutual TLS and ALPN enforcement; unsupported requests are
-rejected with a clear error.
+system OpenSSL (see `examples/https_client.pas`). The TLS 1.2 server core is
+also in place (task 22, `tls.tls12server`): `TTLS12Server` accepts RFC 5246
+handshakes over `ITLSTransport` for ECDHE/DHE + AEAD suites, and the TLS 1.3
+server core follows it (task 23, `tls.tls13server`): `TTLS13Server` drives the
+RFC 8446 1-RTT handshake for the same three AEAD suites with the X25519,
+secp256r1 and secp384r1 groups, and hands a non-TLS-1.3 ClientHello to a
+configured `TTLS12Server`. The listener of milestone H is still planned
+(`docs/plan-server.md`). Renegotiation, TLS 1.0/1.1, CBC cipher suites and
+static-RSA key exchange stay out of scope, as do PSK resumption, 0-RTT,
+`NewSessionTicket`/`KeyUpdate`, HelloRetryRequest, mutual TLS and ALPN
+enforcement; unsupported requests are rejected with a clear error.
 
-Test suite: **`make test` → 386 tests, 0 errors, 0 failures** (FPC
+Test suite: **`make test` → 473 tests, 0 errors, 0 failures** (FPC
 3.2.2; the end-to-end tests are skipped when the `openssl` CLI or the
 regenerated certificate keys are unavailable).
 
@@ -48,8 +53,9 @@ task 19 — see *Follow-up stages* in `docs/tasks/19-embedded-roots.md`.
 
 - Free Pascal ≥ 3.2.2 with the standard packages (`fcl-fpcunit`, `fcl-base`,
   `fcl-web` for `ssockets`);
-- `openssl` CLI — needed only by the end-to-end tests (`openssl s_server`);
-  without it those two tests are skipped;
+- `openssl` CLI — needed only by the end-to-end tests (`openssl s_server`)
+  and by the independent server-signature checks (`openssl dgst`); without it
+  those tests are skipped;
 - `openssl` + `python3` — needed only to regenerate the test fixtures
   (`make fixtures`);
 - `fpcres` — the resource compiler shipped with FPC — needed only to regenerate
@@ -114,12 +120,15 @@ build.sh          convenience wrapper around make
 | `tls.privkey` | server private-key import (task 21): PEM header dispatch (`SplitPEMKey`) and bare-DER dispatch (`DetectDERKey`) over PKCS#1 (`RSA PRIVATE KEY`), PKCS#8 (`PRIVATE KEY`) and SEC1 (`EC PRIVATE KEY`); parsers `ParsePKCS1PrivateKey`/`ParsePKCS8RSAPrivateKey` → `TRSAKey` (with `p*q = n`, `d < n` and matching CRT parameters checked) and `ParseSEC1ECPrivateKey`/`ParsePKCS8ECPrivateKey` → `TECPrivateKey` on P-256/P-384 (scalar in `[1, n-1]`, public point on the curve); `ENCRYPTED PRIVATE KEY` is rejected, never decrypted; malformed input raises `EKeyImportError`, never a partial key |
 | `tls.tls12` | TLS 1.2 client: record layer, handshake, AEAD record protection, alerts, high-level `TTLS12Client` |
 | `tls.tls13` | TLS 1.3 client (RFC 8446): HKDF key schedule, AEAD-only record layer, 1-RTT handshake, high-level `TTLS13Client` |
+| `tls.tls12server` | TLS 1.2 server (RFC 5246, task 22): handshake builders (`ServerHello`, `Certificate` with 3-byte lengths, ECDHE/DHE `ServerKeyExchange`, `ServerHelloDone`, echoed security extensions), `ServerKeyExchange` signing (RSA PKCS#1 v1.5 and ECDSA/DER), suite/group/signature-scheme and EMS/SNI negotiation, the downgrade sentinel, and a high-level `TTLS12Server` (`Accept`, `Send`, `Recv`, `Shutdown`) that speaks only `ITLSTransport` |
+| `tls.tls13server` | TLS 1.3 server (RFC 8446, task 23): TLS 1.3 ClientHello parsing and 1.3-only checks, handshake builders (`ServerHello` with session-id echo and one `key_share`, `EncryptedExtensions` with the `server_name` acknowledgement, TLS 1.3 `Certificate`, `CertificateVerify` with RSA-PSS/SHA-256 or ECDSA, `Finished`), suite/group/signature-scheme negotiation, the full handshake on `TTLS13DeriveKeySchedule` with AEAD-only records, explicit record-sequence limits, encrypted alerts, rejection of HelloRetryRequest/`KeyUpdate`/`NewSessionTicket`, the TLS 1.2 fallback, and a high-level `TTLS13Server` (`Accept`, `Send`, `Recv`, `Shutdown`, `Close`) that speaks only `ITLSTransport` |
 | `tls.tlssocket` | FPC `sslsockets`-compatible socket handler (`TTLSSocketHandler`) and `ITLSTransport` over a socket |
 
-The transport used by `tls.tls12` and `tls.tls13` is abstract (`ITLSTransport`
-with `Read`/`Write`/`BytesAvailable`), so the protocol code never touches a
-socket directly; `TTLSStreamTransport` adapts any `TStream`, and the tests use
-an in-memory mock.
+The transport used by `tls.tls12`, `tls.tls13`, `tls.tls12server` and
+`tls.tls13server` is abstract — `ITLSTransport` with `Read`, `Write` and
+`BytesAvailable` — so the protocol code never touches a socket directly;
+`TTLSStreamTransport` adapts any `TStream`, and the tests use an in-memory
+mock.
 
 ## Integration (drop-in replacement for OpenSSL)
 

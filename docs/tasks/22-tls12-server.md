@@ -1,7 +1,10 @@
 # task 22 — TLS 1.2 server core (stage S2)
 
-Status: planned. Layer 3. Dependencies: 12 (TLS 1.2 client), 21 (private-key
-import). Milestone H, stage S2 of `docs/plan-server.md`.
+Status: implemented (Linux x86_64, FPC 3.2.2) — `src/tls.tls12server.pas`,
+`tests/test_tls12server.pas` (29 tests); the acceptance run (`make test`,
+`make leaktest`, `make check-no-openssl`) is recorded in `docs/progress.md`.
+Layer 3. Dependencies: 12 (TLS 1.2 client), 21 (private-key import).
+Milestone H, stage S2 of `docs/plan-server.md`.
 
 ## Goal
 

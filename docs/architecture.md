@@ -16,7 +16,8 @@ it:
                    roottable -> roots   (embedded root snapshot)
                    privkey              (server key import — task 21)
 [3] prf, tls12, tls13              (use everything below)
-    tls12server, tls13server       (planned — tasks 22, 23)
+    tls12server                    (server side — task 22)
+    tls13server                    (server side — task 23)
 [4] tls.tlssocket, examples        (use [3])
     tls.tlsserversocket            (planned — task 24)
 ```
@@ -33,10 +34,16 @@ decodes PEM/DER with `tls.asn1` and fills the layer-1 key objects (`tls.rsa`,
 server units (tasks 22, 23) receive keys only as objects produced here — never
 as bytes read from a file.
 
-The server units marked *planned* belong to milestone H
-([`plan-server.md`](plan-server.md)) and do not exist yet; they will be added
-by tasks 22–24 and documented here when they ship. They reuse the layer-3
-record/handshake code and speak through the same `ITLSTransport`.
+`tls.tls12server` (task 22) and `tls.tls13server` (task 23) are layer-3 server
+units beside the clients: they build on `tls.tls12`'s record/handshake
+primitives, on `tls.tls13`'s HKDF key schedule and record protection, on
+`tls.prf` and on `tls.privkey`, and they speak through the same
+`ITLSTransport`, so nothing below them needs to know that a second TLS role
+exists. `tls.tls13server` also borrows `TTLS12Server` for version selection: a
+caller-configured, caller-owned instance finishes the TLS 1.2 handshake when the
+ClientHello offers no TLS 1.3. The remaining server unit is still *planned*: the
+layer-4 listener `tls.tlsserversocket` (task 24) belongs to the same milestone H
+([`plan-server.md`](plan-server.md)) and will be documented here when it ships.
 
 ## Units
 
@@ -59,14 +66,17 @@ record/handshake code and speak through the same `ITLSTransport`.
 | `tls.roots` | The only unit naming the root resource: `{$R tlsroots.res}` under `{$ifndef TLS_NO_EMBEDDED_ROOTS}`, `RT_RCDATA` named `TLSROOTS`, SHA-256 self-check of every read (`VerifyEmbeddedRootsSha256`), lazily built process-wide `EmbeddedRoots` store plus `EmbeddedRootsDate`, `EmbeddedRootsIsStale` and `ReleaseEmbeddedRoots`. | `tls.certstore`, `tls.roottable` |
 | `tls.privkey` | Private-key import for the server (task 21, stage S1): PEM header dispatch (`SplitPEMKey` — `RSA PRIVATE KEY` = PKCS#1, `PRIVATE KEY` = PKCS#8, `EC PRIVATE KEY` = SEC1, first block wins) and bare-DER dispatch by structure shape (`DetectDERKey`) both yield a `TKeyBlob` (format + DER). Parsers: `ParsePKCS1PrivateKey` (RFC 8016 A1.2.1 — version 0, positively minimal INTEGERs, `p*q = n`, `d < n`, `e > 1`, matching `dp`/`dq`/`c`) → `TRSAKey`; `ParsePKCS8PrivateKey` (RFC 5958 envelope, `id-rsaEncryption`/`id-ecPublicKey`, optional NULL or supported curve OID) with `ParsePKCS8RSAPrivateKey` and `ParsePKCS8ECPrivateKey` on top of it; `ParseSEC1ECPrivateKey` (RFC 5915 — version 1, fixed-size scalar in [1, n−1], public point on the curve and equal to scalar·G, curve from the named OID or from the scalar length) → `TECKeypair` plus the curve, wrapped by `TECPrivateKey` (owns curve + pair, `Sign`/`Verify`/`PublicPointBytes`). `ENCRYPTED PRIVATE KEY` and `EncryptedPrivateKeyInfo`/PBES OIDs are rejected, never decrypted. Every malformed input raises `EKeyImportError` before any key object exists; the returned object owns its secret material. | `tls.asn1`, `tls.rsa`, `tls.ec`, `tls.bn` |
 | `tls.prf` | TLS 1.2 PRF and key-schedule helpers (RFC 5246, RFC 7627). | `tls.hmac` |
-| `tls.tls12` | TLS 1.2 client: record layer, handshake, AEAD record protection, alerts, `ITLSTransport`, high-level `TTLS12Client`. | `tls.bn`, `tls.rand`, `tls.sha2`, `tls.hmac`, `tls.aes`, `tls.chacha20`, `tls.rsa`, `tls.ec`, `tls.dh`, `tls.prf`, `tls.x509`, `tls.certstore` |
+| `tls.tls12` | TLS 1.2 client: record layer, handshake, AEAD record protection, alerts, `ITLSTransport`, high-level `TTLS12Client`. The ephemeral key objects are role-neutral (`TTLS12ECDHEKey`, `TTLS12DHEKey` — the server half of task 22 derives its premaster secret from the same classes), and the helpers the server needs are public here: `TLSBufTriple` (3-byte lengths for `Certificate`), `EncodeTLSEmptyServerNameExtension` (the SNI acknowledgement), `TLS12CipherSuiteKeyExchange` (suite → key exchange + `TTLS12AuthKind`), `TLS12SignatureSchemeHashKind` and `TLS12RSASignatureBytes` (signature padding to the modulus length). | `tls.bn`, `tls.rand`, `tls.sha2`, `tls.hmac`, `tls.aes`, `tls.chacha20`, `tls.rsa`, `tls.ec`, `tls.dh`, `tls.prf`, `tls.x509`, `tls.certstore` |
 | `tls.tls13` | TLS 1.3 client (RFC 8446): HKDF key schedule, AEAD-only record layer, 1-RTT handshake, `TTLS13Client`; HelloRetryRequest/0-RTT are rejected. | `tls.tls12`, `tls.sha2`, `tls.hmac`, `tls.rand`, `tls.bn`, `tls.ec`, `tls.x25519`, `tls.rsa`, `tls.x509`, `tls.certstore`, `tls.aes`, `tls.chacha20` |
+| `tls.tls12server` | TLS 1.2 server (RFC 5246, task 22, stage S2): handshake-message builders (`BuildTLS12ServerHelloBody`/`BuildTLS12ServerHello`, `BuildTLS12CertificateBody`/`BuildTLS12Certificate` with 3-byte lengths, `BuildTLS12ECDHEServerKeyExchangeParams`/`BuildTLS12DHEServerKeyExchangeParams`, `BuildTLS12ServerKeyExchangeBody`, `BuildTLS12ServerHelloDoneBody`/`BuildTLS12ServerHelloDone`, `BuildTLS12ServerSecurityExtensions`); `ServerKeyExchange` signing over `client_random ‖ server_random ‖ params` (`SignTLS12ServerKeyExchangeRSA` — PKCS#1 v1.5 `DigestInfo`, left-padded to the modulus; `SignTLS12ServerKeyExchangeECDSA` — `TECPrivateKey.Sign` DER-encoded as `ECDSA-Sig-Value` by `EncodeTLS12ECDSASigValue`); negotiation (`SelectTLS12ServerCipherSuite` walks a server preference list of ECDHE/DHE + AEAD suites and never selects CBC, static-RSA or an unknown suite, `SelectTLS12ServerSignatureScheme` per certificate key type/curve, `SelectTLS12ServerKeyExchangeGroup` with a default group for a client without `supported_groups`, `NegotiateTLS12ServerSecurityExtensions` echoing `server_name`/`extended_master_secret`/`renegotiation_info` exactly when offered); the RFC 8446 §4.2.10 downgrade sentinel (`ApplyTLS12DowngradeSentinel`); and the high-level `TTLS12Server` (`SetRSACredentials`/`SetECDSACredentials` take ownership of the `tls.privkey` object, `Accept`, `Send`, `Recv`, `Shutdown`, `Close`, `HandshakeDone`, `CipherSuite`, `CertificateChain`, `SupportsTLS13`). | `tls.bn`, `tls.ec`, `tls.rsa`, `tls.privkey`, `tls.hmac`, `tls.tls12`; implementation: `tls.prf`, `tls.rand` |
+| `tls.tls13server` | TLS 1.3 server (RFC 8446, task 23, stage S3): ClientHello parsing (`ParseTLS13ServerClientHello`/`ParseTLS13ServerClientHelloMessage`, `ParseTLS13ClientShares`/`TLS13ServerClientShares`, `ParseTLS13ProtocolVersions`) that keeps the raw extensions and refuses duplicated or truncated vectors, and the TLS 1.3-only checks (`CheckTLS13ServerClientHello`); server preference lists and selectors (`TLS13ServerCipherSuites`/`SelectTLS13ServerCipherSuite` for the three AEAD suites, `TLS13ServerGroups`/`SelectTLS13ServerKeyShare` for X25519/P-256/P-384, `TLS13ServerSignatureSchemes`/`SelectTLS13ServerSignatureScheme` for `TRSAKey` and `TECPrivateKey`); builders `BuildTLS13ServerHelloBody`/`BuildTLS13ServerHello` (session-id echo, `supported_versions`, one `key_share`, no HRR random), `BuildTLS13ServerEncryptedExtensionsBody`/`BuildTLS13ServerEncryptedExtensions` (empty `server_name` acknowledgement), `BuildTLS13ServerCertificateBody`/`BuildTLS13ServerCertificate` (TLS 1.3 entry format), `BuildTLS13ServerCertificateVerifyBody`/`BuildTLS13ServerCertificateVerify` plus `SignTLS13ServerCertificateVerify` (RSA-PSS/SHA-256, ECDSA on the key's own curve), `BuildTLS13ServerFinishedBody`/`BuildTLS13ServerFinished`; `CheckTLS13ServerRecordSequenceNumber` (RFC 8446 §5.5); and the high-level `TTLS13Server` (`SetRSACredentials`/`SetECDSACredentials` take ownership of the `tls.privkey` object, `Accept`, `Send`, `Recv`, `Shutdown`, `Close`, `HandshakeDone`, `CipherSuite`, `NegotiatedGroup`, `SignatureScheme`, `PendingBytes`, `CertificateChain`, `TLS12Fallback`/`FallbackUsed`). | `tls.bn`, `tls.ec`, `tls.x25519`, `tls.rsa`, `tls.privkey`, `tls.sha2`, `tls.hmac`, `tls.rand`, `tls.x509`, `tls.tls12`, `tls.tls13`, `tls.tls12server` |
 | `tls.tlssocket` | FPC `sslsockets`-compatible socket handler (`TTLSSocketHandler`) and `ITLSTransport` adapter over a connected socket (`TTLSInetSocketTransport`); on Windows, `Connect` falls back to the system certificate store unless `DisableSystemStore` is set. | `tls.tls12`, `tls.certstore`, `ssockets`, `sslsockets`, `sslbase` |
 
 ## Transport abstraction
 
-Protocol code never talks to a socket or a file directly. `tls.tls12` and
-`tls.tls13` read and write through `ITLSTransport`:
+Protocol code never talks to a socket or a file directly. `tls.tls12`,
+`tls.tls13` and the server units `tls.tls12server`/`tls.tls13server` read and
+write through `ITLSTransport`:
 
 ```pascal
 ITLSTransport = interface
@@ -252,6 +262,115 @@ library.
 - AEAD record protection: AES-GCM (RFC 5288) and ChaCha20-Poly1305
   (RFC 7905); CBC and static-RSA suites are explicitly rejected.
 
+## TLS 1.2 server
+
+`tls.tls12server` implements the server side of RFC 5246 on the record and
+handshake plumbing of `tls.tls12` (task 22, stage S2). Like the client it takes
+no socket and no file — only an `ITLSTransport` — and it receives its key
+material as objects from `tls.privkey`:
+
+- Handshake builders: `ServerHello` (extension block, an empty `session_id`
+  for a full non-resumable handshake, and the RFC 8446 §4.2.10 downgrade
+  sentinel in the last 8 bytes of `server_random` when `SupportsTLS13` is set),
+  `Certificate` (`certificate_list` with 3-byte lengths), `ServerKeyExchange`
+  for ECDHE named curves (`curve_type || named_curve || ECPoint`) and for DHE
+  (`dh_p || dh_g || dh_Ys`), and the empty `ServerHelloDone`.
+- `ServerKeyExchange` signatures over
+  `client_random || server_random || params`: RSA PKCS#1 v1.5 with the
+  `DigestInfo` of the negotiated `*_sha256/384/512` scheme, left-padded to the
+  modulus length, or ECDSA over the curve's hash, DER-encoded as
+  `ECDSA-Sig-Value` (one minimal INTEGER per `r`/`s`).
+- Negotiation: `SelectTLS12ServerCipherSuite` walks the server preference list
+  of ECDHE/DHE + AEAD suites and never selects CBC, static-RSA or an unknown
+  offer (the choice also reports the `TTLS12AuthKind` the certificate must
+  match); `SelectTLS12ServerSignatureScheme` intersects the server list with
+  the client's `signature_algorithms` and with the key type/curve;
+  `SelectTLS12ServerKeyExchangeGroup` intersects the server order
+  (P-256/P-384, ffdhe2048/ffdhe3072) with `supported_groups` and falls back to
+  the server default when the client sent none;
+  `NegotiateTLS12ServerSecurityExtensions` echoes `server_name` (as an empty
+  acknowledgement), `extended_master_secret` and `renegotiation_info` exactly
+  when they were offered, and rejects a malformed or duplicated one.
+- Key exchange reuses the role-neutral `TTLS12ECDHEKey`/`TTLS12DHEKey` of
+  `tls.tls12`: the server generates its ephemeral pair from `tls.rand`,
+  publishes its share in `ServerKeyExchange`, derives the premaster secret from
+  the parsed `ClientKeyExchange` and frees the pair. The master secret goes
+  through the RFC 7627 session hash when EMS was negotiated, and the key block
+  through `tls.prf`.
+- `TTLS12Server`: `SetRSACredentials`/`SetECDSACredentials` copy the chain
+  (leaf first) and take ownership of the key object, `Accept(ATransport)` runs
+  the whole handshake (ClientHello → first flight →
+  `ClientKeyExchange`/`ChangeCipherSpec`/`Finished` → server
+  `ChangeCipherSpec`/`Finished`, with the client `verify_data` compared in
+  constant time), and `Send`/`Recv`/`Shutdown`/`Close` mirror `TTLS12Client`.
+  Application data is split into records of at most 2^14 plaintext bytes, each
+  protected with the write key, the fixed IV and a per-direction sequence
+  counter; `Recv` keeps plaintext that a record carried beyond the caller's
+  request and reports `close_notify`, EOF and read timeouts as 0.
+- Failures are loud and never leave a half-open session: an unsupported
+  version, compression, suite, group, signature scheme or extension, a
+  truncated or oversized message and a bad `ClientKeyExchange`/`Finished` all
+  raise `ETLS12Error`, after a best-effort plaintext `handshake_failure` alert
+  (the server `ChangeCipherSpec` has not been sent yet) and with the
+  transcript, ephemeral pair and session keys released.
+
+## TLS 1.3 server
+
+`tls.tls13server` implements the server side of the RFC 8446 1-RTT handshake
+(task 23, stage S3) on top of `tls.tls13`'s key schedule, record protection and
+CertificateVerify/Finished helpers, `tls.tls12`'s transport, record framing,
+alerts and shared encoders, and the keys imported by `tls.privkey`. Like the
+client it takes no socket and no file — only an `ITLSTransport`:
+
+- ClientHello parsing that keeps every extension verbatim next to the derived
+  fields (SNI, `supported_versions`, `supported_groups`,
+  `signature_algorithms`, `client_shares`) and refuses truncated, duplicated or
+  over-long vectors; `CheckTLS13ServerClientHello` adds the requirements that
+  only apply to a TLS 1.3 offer (legacy version 0x0303, one zero compression
+  method, an extensions block), so a TLS 1.2 ClientHello reaches the fallback
+  unjudged.
+- Builders: `ServerHello` (echoed `legacy_session_id`, fixed `legacy_version`
+  and compression, `supported_versions = 0x0304` and exactly one `key_share`,
+  a fresh random unless the caller supplies one, and never the
+  HelloRetryRequest sentinel), `EncryptedExtensions` (the empty `server_name`
+  acknowledgement when the ClientHello carried SNI), `Certificate` in the
+  TLS 1.3 entry format (empty `certificate_request_context`, 3-byte lengths,
+  empty per-entry extensions), `CertificateVerify` and `Finished`.
+- `CertificateVerify` signatures over the RFC 8446 §4.4.3 content with the
+  server context string: ECDSA with the key's own curve hash, DER-encoded as
+  `ECDSA-Sig-Value`, or RSASSA-PSS with SHA-256 and a 32-byte salt, left-padded
+  to the modulus; a scheme that does not match the key type or curve is
+  refused.
+- Negotiation with a server preference list and no silent widening: the three
+  AEAD suites (AES-128-GCM first), X25519/P-256/P-384 (X25519 first) and the
+  signature schemes the installed key can produce. An empty offer, a pre-TLS
+  1.3/CBC/static-RSA/signalling suite, an unknown group, a share for a group
+  the client did not announce and a missing `signature_algorithms` are refused
+  with `ETLS13Error` and a `handshake_failure` alert.
+- Handshake flow: plaintext `ServerHello`, handshake secrets from
+  `TLS13DeriveKeySchedule`, the protected flight (EncryptedExtensions,
+  Certificate, CertificateVerify, Finished) with the transcript extended after
+  each message, the application traffic secrets derived as soon as the server
+  Finished is on the wire (RFC 8446 §7.1 — the client switches its read keys
+  there), then the client `Finished` with a constant-time `verify_data`
+  comparison. `Send`/`Recv`/`Shutdown`/`Close` mirror `TTLS13Client`; the
+  sequence numbers of all four key sets are checked against a wrap
+  (RFC 8446 §5.5) and post-handshake `KeyUpdate`/`NewSessionTicket` messages
+  are refused loudly.
+- Version selection: without a `supported_versions` offer of `0x0304` a
+  caller-configured, caller-owned `TLS12Fallback: TTLS12Server` receives the
+  replayed ClientHello (read once through a private recording/replay
+  transport) and finishes the TLS 1.2 handshake with `SupportsTLS13` set, so
+  the RFC 8446 §4.2.10 downgrade sentinel is written; `Send`/`Recv`/
+  `Shutdown`/`Close` then delegate to it and `FallbackUsed` reports TLS 1.2.
+  With no fallback the ClientHello is refused with a plaintext fatal
+  `protocol_version` alert, never silently downgraded. HelloRetryRequest stays
+  out of scope: a missing or unusable `key_share` after a 1.3 offer is a
+  `handshake_failure`.
+- Alerts follow the state's protection level — plaintext before the
+  `ServerHello`, handshake keys until the server Finished, application keys
+  afterwards — and only one fatal alert is ever written per connection.
+
 ## TLS 1.3 client
 
 `tls.tls13` implements the client side of RFC 8446 on top of the transport and
@@ -308,7 +427,35 @@ tls.tls13  (HKDF + 1-RTT handshake)                    [task 13]
         |  and certificate chain
         +--> tls.x25519 / tls.ec (key_share)
         +--> tls.aes / tls.chacha20 (AEAD record protection)
+
+tls.tls12server  (server half of the handshake)        [task 22]
+        |  driven through ITLSTransport; the listener is task 24
+        +--> tls.tls12 (records, handshake framing, AEAD,
+        |               role-neutral ECDHE/DHE key objects)
+        +--> tls.privkey -> tls.rsa / tls.ec (certificate key, SKE signature)
+        +--> tls.prf (master secret and key block, EMS session hash)
+        +--> tls.rand (server_random, ephemeral (EC)DHE pair)
+
+tls.tls13server  (server half of the 1-RTT handshake)   [task 23]
+        |  driven through ITLSTransport; the listener is task 24
+        +--> tls.tls13 (HKDF key schedule, key_share helpers,
+        |               record protection, CertificateVerify
+        |               content and Finished helpers)
+        +--> tls.tls12 (records, handshake framing, alerts,
+        |               SNI acknowledgement, ECDSA-Sig-Value encoder)
+        +--> tls.privkey -> tls.rsa / tls.ec (CertificateVerify signature)
+        +--> tls.x25519 / tls.ec (server key_share, (EC)DHE secret)
+        +--> tls.rand (ServerHello random, ephemeral key pair)
+        +--> tls.tls12server (optional TLS 1.2 fallback, task 22)
 ```
+
+`tls.tls12server` and `tls.tls13server` have no listener yet (task 24):
+`tests/test_tls12server.pas` and `tests/test_tls13server.pas` drive
+`TTLS12Server.Accept`/`TTLS13Server.Accept` over paired in-memory transports
+against the library's own clients, the `ServerKeyExchange` and
+`CertificateVerify` signatures are checked by the client verifiers and, when the
+CLI is available, by `openssl dgst`, and the TLS 1.2 downgrade sentinel of the
+fallback path is read straight out of the ServerHello bytes the server wrote.
 
 The `examples/https_client.pas` program exercises the TLS 1.2 path end to end
 (via `tls.tlssocket`) and `make check-no-openssl` fails if any library or
