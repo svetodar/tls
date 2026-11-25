@@ -34,7 +34,10 @@ uses
   test_tlssocket,
   {Layer-4 server socket: listener + session, driven over a real loopback
     socket by the library's own clients, so this suite needs threads too.}
-  test_tlsserversocket;
+  test_tlsserversocket,
+  {Task 25 (stage S5): the server driven over a loopback socket by `openssl
+    s_client`, plus library-client/server rounds run in worker threads.}
+  test_server_e2e;
 var
   App: TTestRunner;
 

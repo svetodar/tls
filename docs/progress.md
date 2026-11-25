@@ -15,15 +15,17 @@ them.
 | E | integration: TLS socket layer, OpenSSL-free HTTPS client | done |
 | F | TLS 1.3 client (RFC 8446, 1-RTT, HKDF, AEAD-only, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | in progress — stages S1 (key import, `tls.privkey`), S2 (TLS 1.2 server core, `tls.tls12server`), S3 (TLS 1.3 server core, `tls.tls13server`) and S4 (server socket listener and interop, `tls.tlsserversocket`) done; S5–S6 planned (`docs/plan-server.md`) |
+| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | in progress — stages S1 (key import, `tls.privkey`), S2 (TLS 1.2 server core, `tls.tls12server`), S3 (TLS 1.3 server core, `tls.tls13server`), S4 (server socket listener and interop, `tls.tlsserversocket`) and S5 (server interop and end-to-end tests, `tests/test_server_e2e.pas`) done; S6 planned (`docs/plan-server.md`) |
 
-Test suite: `make test` → **488 tests, 0 errors, 0 failures** (FPC
+Test suite: `make test` → **561 tests, 0 errors, 0 failures** (FPC
 3.2.2); `make check-no-openssl` → no OpenSSL unit references; `make leaktest`
 → `TCertVerifyTests`, `TPrivKeyTests`, `TTLS12ServerTests`,
-`TTLS13ServerTests` and `TTLSServerSocketTests` green with no unfreed block at
-exit. The end-to-end tests drive a real `openssl s_server` and are skipped when
-the `openssl` CLI is unavailable; the server interop checks drive
-`openssl s_client` against `bin/https_server` and skip the same way; the
+`TTLS13ServerTests`, `TTLSServerSocketTests` and `TServerE2ETests` green with
+no unfreed block at exit. The four server suites total 143 tests (61 + 41 +
+26 + 15). The end-to-end tests drive a real `openssl s_server` and are skipped
+when the `openssl` CLI is unavailable; the server interop rounds drive
+`openssl s_client` against the library server — `bin/https_server` and the
+loopback listener of `tests/test_server_e2e.pas` — and skip the same way; the
 network-required test to `example.com` only runs when `TLS_TEST_NETWORK=1`.
 
 ## Merge: wip/subag-tls-transport into main (2026-10-16)
@@ -756,6 +758,95 @@ suite, and the cause was in the tests, not the library:
 created for `GenerateKeyPair` leaked. The helpers now build one curve object and
 pass it to both the key pair and the key.
 
+## Server interop and end-to-end tests (task 25, stage S5 of milestone H)
+
+`tests/test_server_e2e.pas` (`TServerE2ETests`, 61 cases) proves the server
+against an independent reference rather than against itself: every supported
+suite and group runs `openssl s_client` against the library listener
+(`-tls1_2` and `-tls1_3`, RSA and ECDSA server keys, SNI and EMS read out of
+`-tlsextdebug` output), the library's own client drives loopback rounds with
+100 kB of chunked application data in both directions plus a clean
+`close_notify` and a bare `Close` with no alert, and the certificates and the
+`ServerKeyExchange` signatures the server produces are checked by
+`openssl verify` and `openssl dgst` — including refusal cases (`verify` against
+a foreign CA, against the wrong EKU, and a tampered signed data rejected by
+`dgst -verify`). `tests/test_tls12server.pas` grew by 12 cases (DHE-RSA on
+ffdhe2048/ffdhe3072, ECDHE on P-384, AES-256-GCM, and the SNI/EMS/
+renegotiation negotiation rounds), so `TTLS12ServerTests` stands at 41 and the
+four server suites total 143 tests.
+
+- **`TE2EPki` now exports what a reference needs.** The leaf is written as DER
+  (`LeafDerPath` — the exact bytes a `Certificate` message carries, through the
+  new `WriteCertificateDer`, since `openssl verify` reads DER as well as PEM)
+  and its public key as PEM (`PublicKeyPath`, built by the new
+  `PublicKeyInfoDER`/`PublicKeyPEM` from the SPKI the client received), so
+  `openssl verify -CAfile <ca.crt> <leaf.der>` checks the chain the server
+  presents and `openssl dgst -verify <leaf.pub> -signature <sig> <signed>`
+  checks a handshake signature against the key the peer actually got.
+- **`RunOpenSSLClient` bounds every `s_client` round.** `openssl s_client`
+  keeps the connection open reading stdin until it gets EOF, so the helper
+  writes the request in chunks, closes the stdin pipe and passes `-no_ign_eof`
+  — the client exits on that EOF instead of waiting forever. `ATimeoutMs`
+  bounds the whole run: on expiry the child is `Terminate`d and `TimedOut` is
+  set with the output captured so far, so a client stuck on a server that never
+  answers fails rather than hanging the runner. It returns `False` when the CLI
+  is missing (the caller `Ignore`s the round with `OpenSSLSkipMessage`, printed
+  beside every ignored test name), and raises when openssl is present but
+  cannot be started — a broken setup is never reported as a skip.
+- **Two `TProcess` details that would otherwise hang or kill the run.** The
+  default pipe buffer is 1024 bytes, so a request larger than it blocks our
+  write until `s_client` reads it, and a blocked write cannot be cut short by
+  the timeout — the child is waiting for us, not the reverse — hence the stdin
+  pipe is sized to `ClientStdinPipeSize = 65536` (`PipeBufferSize`) to hold a
+  whole request. Writing to a pipe nobody reads raises `SIGPIPE`, whose default
+  action terminates the test process, so `WriteStdin` installs `SIG_IGN` with
+  `FPSigaction` around the write on Unix and restores the previous handler; a
+  client that died surfaces as a short write and a timeout, not as a dead
+  runner.
+- **Leak check and the leak it found.** `TestServerE2ECycleIsHeapNeutral` runs
+  handshakes, the bulk rounds, `Shutdown` and `Close` paths and a refused
+  handshake under `{$ifdef TLS_HEAPTRACE}` within `LEAK_BOUND = 2048`, reading
+  `GetFPCHeapStatus.CurrHeapUsed` instead of `DumpHeap`. The first run reported
+  80 unfreed blocks (5560 bytes); bisecting by round group pointed at
+  `MakeGeneratedCredential`, which created a `TE2EPki` and never freed it — 8
+  blocks per PKI (the object plus its seven path strings), and the temporary
+  directory surviving for the whole suite. `Pki.Free` now sits in the `finally`
+  of the credential builder: a loopback round needs nothing from that directory
+  (the key and the certificate bytes are in memory), so releasing the PKI also
+  deletes it, while the imported key stays with the caller until
+  `FreeCredential`.
+- **Reading heaptrc traces needs `-O-1 -gl`.** The runner built with the
+  default `-O2` names every trace by an address: inlining and register
+  allocation drop the unit and procedure names heaptrc would otherwise print.
+  A bisect run therefore rebuilds `bin/testrunner_leak` with
+  `-O-1 -gl -gh -dTLS_HEAPTRACE` into `build/` (git-ignored, never committed),
+  and the suite is re-verified with the normal flags afterwards — both builds
+  end with `0 unfreed memory blocks` (291 458 709 allocated = freed under
+  `-O-1`, 290 416 753 under `-O2`).
+- **`True heap size` in the heaptrc dump is not a criterion.** The E2E dump
+  prints `True heap size : 18446744073706242048` — heaptrc's counter wrapped
+  below zero (−3 309 568) on this suite, while the other five suites print
+  sane megabyte-scale values. The criterion is the block line: allocated and
+  freed counts equal and `0 unfreed memory blocks : 0`. The wrapped number is
+  cosmetic (it comes from the multi-megabyte churn of record and big-integer
+  buffers being returned to the OS) and must not be read as a leak.
+
+State of the acceptance checks (Linux x86_64, FPC 3.2.2):
+
+- `make test` → **561 tests, 0 errors, 0 failures**, including the 61 new
+  `TServerE2ETests` and the 12 added `TTLS12ServerTests` cases.
+- `make leaktest` gained `TServerE2ETests` (six suites, one invocation each —
+  `consoletestrunner` keeps only the last `--suite=` flag): `TCertVerifyTests`
+  (62), `TPrivKeyTests` (16), `TTLS12ServerTests` (41), `TTLS13ServerTests`
+  (26), `TTLSServerSocketTests` (15) and `TServerE2ETests` (61) all pass with 0
+  failures and `0 unfreed memory blocks`. Like the other server suites, the
+  E2E suite takes about 12 minutes under heaptrc.
+- `make check-no-openssl` → no OpenSSL unit reference; the new file is test
+  code in `tests/`, outside the `src/` + `examples/*.pas` scan.
+- Every `openssl s_client`, `verify` and `dgst` round is skipped with an
+  explicit message when the CLI is unavailable; none was deleted or weakened to
+  get green.
+
 ## Verified vectors
 
 - **BN:** multiplication/division/ModInverse/ModPow checked against Python
@@ -931,6 +1022,18 @@ pass it to both the key pair and the key.
   the memory manager has released a page back to the OS; for a heap-growth
   check read `GetFPCHeapStatus.CurrHeapUsed` instead (see
   `TestWinSystemStoreNoLeak`).
+- `TProcess` pipes are 1024 bytes by default: a write larger than that blocks
+  until the child reads it, and a blocked write cannot be cut short by a
+  timeout because the child is waiting for us. Set `PipeBufferSize` to the
+  payload size (`RunOpenSSLClient` uses 65536 for `openssl s_client` stdin).
+  A write into a pipe whose reader has exited raises `SIGPIPE`, whose default
+  action kills the process — install `SIG_IGN` with `FPSigaction` around the
+  write on Unix (`baseunix`) and restore the previous handler.
+- heaptrc's dump line `True heap size` can wrap below zero on a suite that
+  hands multi-megabyte buffers back to the OS (`18446744073706242048` is
+  −3 309 568); the leak criterion is the allocated/freed block line, not that
+  counter. Traces are readable only when the binary is built with `-O-1 -gl`:
+  `-O2` inlines away the unit and procedure names heaptrc prints.
 
 ## How to rebuild test data
 

@@ -167,6 +167,14 @@ $(LEAKAPP): $(TESTUNITS) $(TESTS)/testrunner.lpr $(SOURCES) | check-roots-file
 # the accepted-socket transport and TTLSServerSession over a real loopback
 # connection, including the refused-handshake and vanished-client error paths
 # that must still close the socket and free both cloned keys.
+# TServerE2ETests covers the server interop paths of task 25 end to end: the
+# openssl s_client rounds, the openssl verify/dgst checks on the certificates and
+# signatures the server builds, the 100 kB multi-chunk exchange in both
+# directions and the close_notify shutdown, all over a loopback listener with
+# throwaway keys in a private temp directory. Its heap-neutral cycle drives
+# handshakes, bulk rounds, Shutdown and Close paths and a refused handshake, so
+# the whole cycle must leave the allocation count unchanged; the openssl CLI
+# rounds skip with an explicit message when the CLI is not installed.
 # A failing suite exits non-zero and stops the target.
 leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TCertVerifyTests --format=plain
@@ -174,6 +182,7 @@ leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TTLS12ServerTests --format=plain
 	$(LEAKAPP) --suite=TTLS13ServerTests --format=plain
 	$(LEAKAPP) --suite=TTLSServerSocketTests --format=plain
+	$(LEAKAPP) --suite=TServerE2ETests --format=plain
 
 # Regenerate certificate and DER fixtures. Requires `openssl` and `python3`.
 # certgen is built first: gen_certs.sh calls it for the self-signed server

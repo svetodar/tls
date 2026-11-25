@@ -254,7 +254,14 @@ library.
   the standalone `tests/tools/certgen.lpr` build self-signed RSA and EC
   certificates over the TBSCertificate's own DER bytes, and
   `tests/fixtures/gen_certs.sh` uses that generator for the fixture certificates
-  that the interop tests serve. They are test helpers, not library API.
+  that the interop tests serve. The export helpers added for task 25 put such a
+  certificate and its key where an independent reference can read them:
+  `WriteCertificateDer` writes the DER a `Certificate` message carries (`openssl
+  verify` reads DER as well as PEM), and `PublicKeyInfoDER`/`PublicKeyPEM`/
+  `WritePublicKeyPEM` export the key's DER SubjectPublicKeyInfo as the PEM block
+  `openssl x509 -pubkey` prints, so `openssl dgst -verify` checks a handshake
+  signature against the public key the client received. They are test helpers,
+  not library API.
 
 ## TLS 1.2 client
 
@@ -535,8 +542,10 @@ for. `tests/test_tls12server.pas` and `tests/test_tls13server.pas` still drive
 `TTLS12Server.Accept`/`TTLS13Server.Accept` over paired in-memory transports
 against the library's own clients, the `ServerKeyExchange` and
 `CertificateVerify` signatures are checked by the client verifiers and, when the
-CLI is available, by `openssl dgst`, and the TLS 1.2 downgrade sentinel of the
-fallback path is read straight out of the ServerHello bytes the server wrote.
+CLI is available, by `openssl dgst` over the exported SubjectPublicKeyInfo
+(`PublicKeyInfoDER`/`PublicKeyPEM` of the key the server signed with), and the
+TLS 1.2 downgrade sentinel of the fallback path is read straight out of the
+ServerHello bytes the server wrote.
 `tests/test_tlsserversocket.pas` runs the same rounds over a real loopback
 socket: `TTLSTCPServerListener` binds a port on 127.0.0.1, a worker thread
 accepts one connection and runs `TTLSServerSession`, and the library's own
@@ -555,15 +564,30 @@ is driven directly through `ITLSTransport` by `tests/test_tls13_e2e.pas` and
 `tests/tools/tls13_client.pas`.
 
 The tests that need a live TLS server (`test_tls12_e2e`, `test_tls13_e2e`,
-`test_tlssocket`) share `tests/e2e_support.pas`: it generates a throwaway CA
-and leaf certificate with the `openssl` CLI for the run and provides a
-bounded connect, so those tests need neither fixture key material nor an
-unbounded wait. `openssl` remains the only external reference they use, and
-only as a server/interoperability partner. `test_tlsserversocket` runs its
-loopback rounds without the CLI: throwaway self-signed certificates built by
-`e2e_support.BuildSelfSignedCertificate`, plus the fixture leaf/CA pair from
-`make fixtures` for the chain-verification rounds, which skip when the
-git-ignored fixture keys are absent.
+`test_tlssocket`, `test_server_e2e`) share `tests/e2e_support.pas`: it
+generates a throwaway CA and leaf certificate with the `openssl` CLI for the
+run (`TE2EPki`, RSA or EC on P-256 or P-384) and provides a bounded connect,
+so those tests need neither fixture key material nor an unbounded wait.
+Besides the PEM pair a server starts with, `TE2EPki` exports the leaf as DER
+(`leaf.der` — the exact bytes a `Certificate` message carries) and its public
+key as a PEM SubjectPublicKeyInfo (`leaf.pub`), so a reference check reads what
+the wire actually carried: `openssl verify -CAfile <ca.crt> leaf.der` checks
+the chain the server presents, and `openssl dgst -sha256|-sha384 -verify
+leaf.pub -signature <sig> <signed>` checks a `ServerKeyExchange` or
+`CertificateVerify` signature against the key the client received. The same
+pair is written for a certificate the library built itself, through
+`WriteCertificateDer` and `WritePublicKeyPEM` over the `PublicKeyInfoDER` of
+the key the server holds. `RunOpenSSLClient` drives `openssl s_client` against
+the library server: it feeds stdin, closes it (`-no_ign_eof` makes the client
+exit on that EOF), ignores SIGPIPE while writing, and kills the client once the
+run exceeds its bound, so a client stuck on a server that never answers fails
+with the output captured so far instead of hanging the run. `openssl` remains
+the only external reference they use — as a server/interoperability partner and
+as the independent verifier of handshake signatures and chains.
+`test_tlsserversocket` runs its loopback rounds without the CLI: throwaway
+self-signed certificates built by `e2e_support.BuildSelfSignedCertificate`,
+plus the fixture leaf/CA pair from `make fixtures` for the chain-verification
+rounds, which skip when the git-ignored fixture keys are absent.
 
 ## Conventions
 

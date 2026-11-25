@@ -1,6 +1,16 @@
 # task 25 — server interop and end-to-end tests (stage S5)
 
-Status: planned. Layer 4 (tests). Dependencies: 24 (server socket), 16 (the
+Status: implemented (Linux x86_64, FPC 3.2.2) — `tests/test_server_e2e.pas`
+(61 tests: in-memory rounds for every supported suite and group, loopback
+rounds with 100 kB chunked application data and a clean `close_notify`,
+`openssl s_client` TLS 1.2/TLS 1.3 rounds with RSA and ECDSA server keys plus
+SNI and EMS, and signature checks through `openssl dgst`/`openssl verify`),
+extended `tests/e2e_support.pas` and `tests/test_tls12server.pas`
+(`TTLS12ServerTests` grown to 41), registered in `tests/testrunner.lpr`. The
+four server suites total 143 tests (61 + 41 + 26 + 15); the acceptance run
+(`make test` → 561 tests, 0 errors, 0 failures; `make leaktest` → all suites
+green, 0 unfreed blocks across every handshake) is recorded in
+`docs/progress.md`. Layer 4 (tests). Dependencies: 24 (server socket), 16 (the
 existing E2E harness, `tests/e2e_support.pas`). Milestone H, stage S5 of
 `docs/plan-server.md`.
 
@@ -34,13 +44,13 @@ library's own client over a real socket, and paired memory transports.
 
 ## Acceptance criteria
 
-- [ ] `make test` green with the new suites registered in
+- [x] `make test` green with the new suites registered in
       `tests/testrunner.lpr`.
-- [ ] `openssl s_client` interop passes for TLS 1.2 and TLS 1.3 wherever the
+- [x] `openssl s_client` interop passes for TLS 1.2 and TLS 1.3 wherever the
       CLI is available; the skip path is explicit and reported.
-- [ ] Server signatures produced during the interop runs are verified by
+- [x] Server signatures produced during the interop runs are verified by
       `openssl verify`/`openssl dgst`, not only by our own verifier.
-- [ ] `make leaktest` green on the server suites.
+- [x] `make leaktest` green on the server suites.
 
 ## Out of scope for this task
 

@@ -45,8 +45,13 @@ static-RSA key exchange stay out of scope, as do PSK resumption, 0-RTT,
 `NewSessionTicket`/`KeyUpdate`, HelloRetryRequest, mutual TLS and ALPN
 enforcement; unsupported requests are rejected with a clear error.
 
-Test suite: **`make test` → 488 tests, 0 errors, 0 failures** (FPC
-3.2.2; the end-to-end tests are skipped when the `openssl` CLI or the
+Test suite: **`make test` → 561 tests, 0 errors, 0 failures** (FPC
+3.2.2; the end-to-end tests drive a real `openssl s_server`, and the server
+interop rounds of `tests/test_server_e2e.pas` drive `openssl s_client`
+against the library's own listener — TLS 1.2 and TLS 1.3 rounds over every
+supported suite and group with RSA and ECDSA server keys, plus `openssl
+verify`/`openssl dgst` checks of the presented chain and handshake
+signatures — and both groups are skipped when the `openssl` CLI or the
 regenerated certificate keys are unavailable).
 
 Verified on the Windows x86_64 FPC 3.2.2 target. A Linux verification run
@@ -58,8 +63,9 @@ task 19 — see *Follow-up stages* in `docs/tasks/19-embedded-roots.md`.
 
 - Free Pascal ≥ 3.2.2 with the standard packages (`fcl-fpcunit`, `fcl-base`,
   `fcl-web` for `ssockets`);
-- `openssl` CLI — needed only by the end-to-end tests (`openssl s_server`)
-  and by the independent server-signature checks (`openssl dgst`); without it
+- `openssl` CLI — needed only by the end-to-end tests (`openssl s_server`),
+  by the server interop rounds (`openssl s_client` against the library
+  server, plus `openssl verify`/`openssl dgst` signature checks); without it
   those tests are skipped;
 - `openssl` + `python3` — needed only to regenerate the test fixtures
   (`make fixtures`);
