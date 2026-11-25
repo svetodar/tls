@@ -217,8 +217,13 @@ begin
   end;
   if Length(Clean) = 0 then
     raise ETLSServerSocketError.Create('PEM certificate: empty base64 block');
+  if Length(Clean) mod 4 = 1 then
+    raise ETLSServerSocketError.Create(
+      'PEM certificate: truncated base64 block (one trailing character)');
 
-  SetLength(Result, (Length(Clean) div 4) * 3);
+  { Unpadded blocks (len mod 4 = 2 or 3) carry the last 1 or 2 bytes, so the
+    buffer must cover the ceil(len/4) quartets, not only whole ones. }
+  SetLength(Result, ((Length(Clean) + 3) div 4) * 3);
   I := 1;
   J := 0;
   while I <= Length(Clean) do
