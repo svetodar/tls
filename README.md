@@ -20,7 +20,7 @@ The library targets **FPC 3.2.2** and is written in plain Object Pascal
 | E | integration: TLS socket layer, drop-in replacement for OpenSSL | done |
 | F | TLS 1.3 client (1-RTT, AEAD, HKDF, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server: key import (21), TLS 1.2 server core (22), TLS 1.3 server (23), listener (24) | in progress — `docs/plan-server.md`: tasks 21, 22 and 23 done |
+| H | TLS server: key import (21), TLS 1.2 server core (22), TLS 1.3 server (23), listener (24) | in progress — `docs/plan-server.md`: tasks 21, 22, 23 and 24 done |
 
 TLS 1.2 and TLS 1.3 currently interoperate end to end with a real TLS
 server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
@@ -34,13 +34,18 @@ handshakes over `ITLSTransport` for ECDHE/DHE + AEAD suites, and the TLS 1.3
 server core follows it (task 23, `tls.tls13server`): `TTLS13Server` drives the
 RFC 8446 1-RTT handshake for the same three AEAD suites with the X25519,
 secp256r1 and secp384r1 groups, and hands a non-TLS-1.3 ClientHello to a
-configured `TTLS12Server`. The listener of milestone H is still planned
-(`docs/plan-server.md`). Renegotiation, TLS 1.0/1.1, CBC cipher suites and
+configured `TTLS12Server`. The listener of milestone H is in place too
+(task 24, `tls.tlsserversocket`): `TTLSTCPServerListener` binds a TCP port with
+`SO_REUSEADDR`, and `TTLSServerSession` runs one handshake per accepted
+connection — TLS 1.3, or TLS 1.2 through the fallback — over a socket transport
+whose readiness wait is bounded by `select()`; `examples/https_server.pas`
+answers `openssl s_client -tls1_3` and `-tls1_2` with an `HTTP/1.0 200 OK`
+response. Renegotiation, TLS 1.0/1.1, CBC cipher suites and
 static-RSA key exchange stay out of scope, as do PSK resumption, 0-RTT,
 `NewSessionTicket`/`KeyUpdate`, HelloRetryRequest, mutual TLS and ALPN
 enforcement; unsupported requests are rejected with a clear error.
 
-Test suite: **`make test` → 473 tests, 0 errors, 0 failures** (FPC
+Test suite: **`make test` → 488 tests, 0 errors, 0 failures** (FPC
 3.2.2; the end-to-end tests are skipped when the `openssl` CLI or the
 regenerated certificate keys are unavailable).
 
@@ -71,7 +76,7 @@ make            # build the test runner and run the unit tests
 make build      # build bin/testrunner only
 make test       # run the tests
 make leaktest   # same runner built with heaptrc; runs the leak checks
-make example    # build bin/https_client (OpenSSL-free HTTPS client)
+make example    # build bin/https_client and bin/https_server (OpenSSL-free HTTPS client and server)
 make check-no-openssl  # verify no library/example uses clause pulls in openssl
 ./build.sh      # same as "make test", with a gmkdir shim when needed
 make fixtures   # regenerate certificate and DER fixtures (openssl + python3)
@@ -84,7 +89,7 @@ make clean
 
 ```
 src/              library units (tls.<area>.pas)
-examples/         example programs (https_client.pas)
+examples/         example programs (https_client.pas, https_server.pas)
 tests/            fpcunit tests, one unit per source area
 tests/fixtures/   certificates, DER vectors, fixture generator (gen_certs.sh)
 tests/tools/      standalone debugging programs (not part of the test run)
@@ -123,12 +128,14 @@ build.sh          convenience wrapper around make
 | `tls.tls12server` | TLS 1.2 server (RFC 5246, task 22): handshake builders (`ServerHello`, `Certificate` with 3-byte lengths, ECDHE/DHE `ServerKeyExchange`, `ServerHelloDone`, echoed security extensions), `ServerKeyExchange` signing (RSA PKCS#1 v1.5 and ECDSA/DER), suite/group/signature-scheme and EMS/SNI negotiation, the downgrade sentinel, and a high-level `TTLS12Server` (`Accept`, `Send`, `Recv`, `Shutdown`) that speaks only `ITLSTransport` |
 | `tls.tls13server` | TLS 1.3 server (RFC 8446, task 23): TLS 1.3 ClientHello parsing and 1.3-only checks, handshake builders (`ServerHello` with session-id echo and one `key_share`, `EncryptedExtensions` with the `server_name` acknowledgement, TLS 1.3 `Certificate`, `CertificateVerify` with RSA-PSS/SHA-256 or ECDSA, `Finished`), suite/group/signature-scheme negotiation, the full handshake on `TTLS13DeriveKeySchedule` with AEAD-only records, explicit record-sequence limits, encrypted alerts, rejection of HelloRetryRequest/`KeyUpdate`/`NewSessionTicket`, the TLS 1.2 fallback, and a high-level `TTLS13Server` (`Accept`, `Send`, `Recv`, `Shutdown`, `Close`) that speaks only `ITLSTransport` |
 | `tls.tlssocket` | FPC `sslsockets`-compatible socket handler (`TTLSSocketHandler`) and `ITLSTransport` over a socket |
+| `tls.tlsserversocket` | server socket integration (task 24, layer 4): `TTTLSServerConfig` — DER certificate chain (leaf first), one borrowed RSA or ECDSA key imported by `tls.privkey`, optional SNI `Host`, advertised-only `ALPN` list — validated up front by `ServerConfigValidate` with the typed `ETLSServerSocketError`; `TTLSTCPServerListener` — a `TInetServer` subclass with no application handler, `SO_REUSEADDR` binding and public `Open`/`Close`/`AcceptConnection`/`Listening`; `TTLSServerSocketTransport` — an `ITLSTransport` over the accepted socket whose read/write readiness wait is bounded by `select()` (`TimeoutMs`, default `TLSServerSocketDefaultTimeoutMs`, 0 = indefinite); `TTLSServerSession` — one accepted connection: clones the configured key for each layer-3 server (both take ownership), runs TLS 1.3 through `TTLS13Server` with a `TTLS12Server` fallback (`SupportsTLS12`), then `Send`/`Recv`/`Shutdown`/`Close`, reporting `NegotiatedVersion`/`CipherSuite`/`FallbackUsed` and closing the socket and freeing the key material on every refused handshake |
 
 The transport used by `tls.tls12`, `tls.tls13`, `tls.tls12server` and
 `tls.tls13server` is abstract — `ITLSTransport` with `Read`, `Write` and
 `BytesAvailable` — so the protocol code never touches a socket directly;
-`TTLSStreamTransport` adapts any `TStream`, and the tests use an in-memory
-mock.
+`TTLSStreamTransport` adapts any `TStream`, `TTLSInetSocketTransport` and
+`TTLSServerSocketTransport` adapt sockets (the latter with a `select()`-bounded
+readiness wait), and the tests use an in-memory mock.
 
 ## Integration (drop-in replacement for OpenSSL)
 
@@ -167,10 +174,18 @@ begin
 end;
 ```
 
-The complete program is [`examples/https_client.pas`](examples/https_client.pas)
-(`make example`); `make check-no-openssl` proves that neither the library nor
-the example imports the FPC OpenSSL bindings. No system `libssl`/`libcrypto`
-is required at build or run time.
+The complete programs are [`examples/https_client.pas`](examples/https_client.pas)
+and [`examples/https_server.pas`](examples/https_server.pas) (`make example`);
+`make check-no-openssl` proves that neither the library nor the examples import
+the FPC OpenSSL bindings. No system `libssl`/`libcrypto` is required at build or
+run time.
+
+The server example is the layer-4 shape: it loads a certificate chain and a
+private key through `tls.privkey`, validates them as a `TTTLSServerConfig`, and
+serves one TLS session per accepted connection — `TTLSTCPServerListener.Open`
+and `AcceptConnection` feeding `TTLSServerSession.Accept`, then `Send` and
+`Shutdown`. A `--tls13-only` endpoint refuses a TLS 1.2 ClientHello with a
+fatal `protocol_version` alert instead of downgrading.
 
 ## Embedded root certificates
 

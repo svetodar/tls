@@ -31,8 +31,10 @@ uses
   test_tls13_e2e,
   test_roottable,
   test_roots,
-  test_tlssocket;
-
+  test_tlssocket,
+  {Layer-4 server socket: listener + session, driven over a real loopback
+    socket by the library's own clients, so this suite needs threads too.}
+  test_tlsserversocket;
 var
   App: TTestRunner;
 

@@ -15,15 +15,16 @@ them.
 | E | integration: TLS socket layer, OpenSSL-free HTTPS client | done |
 | F | TLS 1.3 client (RFC 8446, 1-RTT, HKDF, AEAD-only, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | in progress — stages S1 (key import, `tls.privkey`), S2 (TLS 1.2 server core, `tls.tls12server`) and S3 (TLS 1.3 server core, `tls.tls13server`) done; S4–S6 planned (`docs/plan-server.md`) |
+| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | in progress — stages S1 (key import, `tls.privkey`), S2 (TLS 1.2 server core, `tls.tls12server`), S3 (TLS 1.3 server core, `tls.tls13server`) and S4 (server socket listener and interop, `tls.tlsserversocket`) done; S5–S6 planned (`docs/plan-server.md`) |
 
-Test suite: `make test` → **473 tests, 0 errors, 0 failures** (FPC
+Test suite: `make test` → **488 tests, 0 errors, 0 failures** (FPC
 3.2.2); `make check-no-openssl` → no OpenSSL unit references; `make leaktest`
-→ `TCertVerifyTests`, `TPrivKeyTests`, `TTLS12ServerTests` and
-`TTLS13ServerTests` green with no unfreed block at exit. The end-to-end tests
-drive a real `openssl s_server` and are skipped when the `openssl` CLI is
-unavailable; the network-required test to `example.com` only runs when
-`TLS_TEST_NETWORK=1`.
+→ `TCertVerifyTests`, `TPrivKeyTests`, `TTLS12ServerTests`,
+`TTLS13ServerTests` and `TTLSServerSocketTests` green with no unfreed block at
+exit. The end-to-end tests drive a real `openssl s_server` and are skipped when
+the `openssl` CLI is unavailable; the server interop checks drive
+`openssl s_client` against `bin/https_server` and skip the same way; the
+network-required test to `example.com` only runs when `TLS_TEST_NETWORK=1`.
 
 ## Merge: wip/subag-tls-transport into main (2026-10-16)
 
@@ -671,6 +672,89 @@ State of the acceptance checks (Linux x86_64, FPC 3.2.2):
   `tls.tls12server`).
 - Loopback-socket and `openssl s_client` interop need the listener of stage S4
   (task 24), so they are not part of this stage.
+
+## Server socket listener (task 24, stage S4 of milestone H)
+
+`tls.tlsserversocket` is layer 4: a listener, an accepted-socket transport and a
+per-connection session. The layer-3 servers stay transport-agnostic — this unit
+only adapts a socket to `ITLSTransport` and owns the connection lifecycle.
+
+- **Configuration** (`TTTLSServerConfig`): a DER certificate chain (leaf first),
+  exactly one private-key object (RSA or ECDSA, *borrowed* — the caller keeps it),
+  an optional SNI `Host` and an `ALPN` list that is advertised but never enforced.
+  `ServerConfigValidate` refuses an empty chain, an empty certificate, a key that
+  cannot sign for the chain, an RSA key below 2048 bits, a malformed host or ALPN
+  entry and a configuration without a key, all through the typed
+  `ETLSServerSocketError`. The library reads no configuration files of its own;
+  the example loads the chain through `tls.x509` and the key through `tls.privkey`.
+- **Listener** (`TTLSTCPServerListener`, a `TInetServer` subclass with no
+  application handler — the TLS session, not FPC's handler machinery, owns the
+  connection): `Bind` sets `SO_REUSEADDR` before binding so a restart on the same
+  port does not hit `TIME_WAIT`; `Accept` is overridden to retry on `EINTR` and to
+  raise `ETLSServerSocketError` rather than `ESocketError`; `AcceptConnection`
+  publishes the protected `GetConnection` as a `TSocketStream`. `Close` is
+  terminal (`TSocketServer` owns the fd), so a reopened listener is a new
+  instance.
+- **Accepted-socket transport** (`TTLSServerSocketTransport`): talks to the fd
+  with `fprecv`/`fpsend` (`MSG_NOSIGNAL` on Unix) and waits for read or write
+  readiness in `select()` bounded by `TimeoutMs` — default
+  `TLSServerSocketDefaultTimeoutMs = 10000`, `0` waits indefinitely, a negative
+  value is refused. `EINTR` restarts the wait, and sub-second timeouts are passed
+  as `tv_sec`/`tv_usec`, so the whole-second rounding of `TInetSocket` (see
+  `AGENTS.md`) does not apply here.
+- **Session** (`TTLSServerSession`, single-use per connection): owns the accepted
+  `TSocketStream`, clones the configured key once per connection
+  (`CloneRSACertificateKey`/`CloneECDSACertificateKey`) because both layer-3
+  servers take ownership of the key they are given, installs credentials, wires
+  `TTLS13Server.TLS12Fallback` to a `TTLS12Server` with `SupportsTLS13` set (so the
+  RFC 8446, 4.2.10 `DOWNGRD\x01` sentinel is written), and runs `Accept`. Version
+  negotiation stays inside the TLS 1.3 server — the session never sniffs
+  ClientHellos. `NegotiatedVersion`, `CipherSuite`, `HandshakeDone` and
+  `FallbackUsed` report the result; `Send`/`Recv`/`Shutdown`/`Close` delegate to
+  whichever server answered, and `Destroy` frees both clones while leaving the
+  borrowed key alone.
+- **Failure paths**: `Accept` builds the transport before taking ownership of the
+  stream and wraps setup plus handshake in one `try`; `ReleaseSession` releases
+  each step through a guarded helper (`ServerReleaseObject`) so a failure in one
+  step cannot skip the next — the socket is always closed and the routine never
+  raises — and the original typed error is re-raised unchanged, so exactly one
+  alert reaches the peer (the layer-3 server already sent it).
+- **Example** (`examples/https_server.pas`, built by `make example` alongside
+  `https_client`): positional `<certfile> <keyfile> [port] [path]` plus
+  `--bind/--host/--alpn/--tls13-only/--once/--timeout`. The chain comes from PEM
+  (leaf first, local RFC 4648 base64 decoder, every certificate parsed by
+  `ParseCertificate`) or a single DER certificate; the key through `tls.privkey`
+  (PKCS#1/PKCS#8/SEC1, PEM or DER, encrypted keys refused). One single-threaded
+  accept loop; each round answers a fixed GET with `HTTP/1.0 200 OK` whose body
+  reports protocol, cipher and fallback.
+
+Verified (Linux x86_64, FPC 3.2.2):
+
+- `openssl s_client` against `bin/https_server`: TLS 1.3 (`TLS_AES_128_GCM_SHA256`)
+  and the TLS 1.2 fallback (`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`,
+  `TLS_ECDHE_ECDSA_…` for the ECDSA fixture) both answer `GET /` with a 200;
+  `--tls13-only` sends a fatal `protocol_version` alert (number 70) to a `-tls1_2`
+  client and the same listener keeps serving the next TLS 1.3 request. These
+  checks are skipped when the `openssl` CLI is unavailable.
+- `tests/test_tlsserversocket.pas` (`TTLSServerSocketTests`, 15 cases) drives real
+  127.0.0.1 rounds: TLS 1.3 and TLS 1.2-fallback handshakes with the library's own
+  clients over `TTLSInetSocketTransport` (RSA and ECDSA), fixture chains (leaf +
+  issuer) verified against a store holding only the CA and rejected when the CA is
+  absent, six refused-handshake rounds that read the fatal alert straight off the
+  socket (`protocol_version`, `handshake_failure` from the fallback rejecting a
+  CBC/static-RSA offer and from a TLS 1.3 signature-scheme mismatch) and assert
+  EOF or reset plus a surviving listener, and `TestServerSessionNoLeak` over the
+  whole set under `{$ifdef TLS_HEAPTRACE}`.
+- `make test` → **488 tests, 0 errors, 0 failures**; `make leaktest` gained
+  `TTLSServerSocketTests` and reports `0 unfreed memory blocks` for all five
+  suites; `make check-no-openssl` → no OpenSSL unit reference.
+
+The first `make leaktest` run reported 42 unfreed blocks (1392 bytes) in the new
+suite, and the cause was in the tests, not the library:
+`TECPrivateKey.Create(CurveP256, GenerateKeyPair(CurveP256))` builds a fresh
+`TECCurve` per call and the key owns only the one it is handed, so the curve
+created for `GenerateKeyPair` leaked. The helpers now build one curve object and
+pass it to both the key pair and the key.
 
 ## Verified vectors
 

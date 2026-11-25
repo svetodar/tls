@@ -18,8 +18,9 @@ it:
 [3] prf, tls12, tls13              (use everything below)
     tls12server                    (server side — task 22)
     tls13server                    (server side — task 23)
-[4] tls.tlssocket, examples        (use [3])
-    tls.tlsserversocket            (planned — task 24)
+[4] tls.tlssocket                (client socket handler — task 14)
+    tls.tlsserversocket          (server listener — task 24)
+    examples                     (https_client, https_server)
 ```
 
 `tls.roottable` sits beside `tls.certstore`: it depends on it (and on
@@ -41,9 +42,11 @@ primitives, on `tls.tls13`'s HKDF key schedule and record protection, on
 `ITLSTransport`, so nothing below them needs to know that a second TLS role
 exists. `tls.tls13server` also borrows `TTLS12Server` for version selection: a
 caller-configured, caller-owned instance finishes the TLS 1.2 handshake when the
-ClientHello offers no TLS 1.3. The remaining server unit is still *planned*: the
-layer-4 listener `tls.tlsserversocket` (task 24) belongs to the same milestone H
-([`plan-server.md`](plan-server.md)) and will be documented here when it ships.
+ClientHello offers no TLS 1.3. The layer-4 listener `tls.tlsserversocket`
+(task 24, stage S4 of milestone H — [`plan-server.md`](plan-server.md)) completes
+the server side: it binds a TCP port, accepts one connection at a time, adapts the
+accepted socket to `ITLSTransport` and runs `TTLS13Server` with a `TTLS12Server`
+fallback per connection, so no layer-3 unit ever sees a socket.
 
 ## Units
 
@@ -71,6 +74,7 @@ layer-4 listener `tls.tlsserversocket` (task 24) belongs to the same milestone H
 | `tls.tls12server` | TLS 1.2 server (RFC 5246, task 22, stage S2): handshake-message builders (`BuildTLS12ServerHelloBody`/`BuildTLS12ServerHello`, `BuildTLS12CertificateBody`/`BuildTLS12Certificate` with 3-byte lengths, `BuildTLS12ECDHEServerKeyExchangeParams`/`BuildTLS12DHEServerKeyExchangeParams`, `BuildTLS12ServerKeyExchangeBody`, `BuildTLS12ServerHelloDoneBody`/`BuildTLS12ServerHelloDone`, `BuildTLS12ServerSecurityExtensions`); `ServerKeyExchange` signing over `client_random ‖ server_random ‖ params` (`SignTLS12ServerKeyExchangeRSA` — PKCS#1 v1.5 `DigestInfo`, left-padded to the modulus; `SignTLS12ServerKeyExchangeECDSA` — `TECPrivateKey.Sign` DER-encoded as `ECDSA-Sig-Value` by `EncodeTLS12ECDSASigValue`); negotiation (`SelectTLS12ServerCipherSuite` walks a server preference list of ECDHE/DHE + AEAD suites and never selects CBC, static-RSA or an unknown suite, `SelectTLS12ServerSignatureScheme` per certificate key type/curve, `SelectTLS12ServerKeyExchangeGroup` with a default group for a client without `supported_groups`, `NegotiateTLS12ServerSecurityExtensions` echoing `server_name`/`extended_master_secret`/`renegotiation_info` exactly when offered); the RFC 8446 §4.2.10 downgrade sentinel (`ApplyTLS12DowngradeSentinel`); and the high-level `TTLS12Server` (`SetRSACredentials`/`SetECDSACredentials` take ownership of the `tls.privkey` object, `Accept`, `Send`, `Recv`, `Shutdown`, `Close`, `HandshakeDone`, `CipherSuite`, `CertificateChain`, `SupportsTLS13`). | `tls.bn`, `tls.ec`, `tls.rsa`, `tls.privkey`, `tls.hmac`, `tls.tls12`; implementation: `tls.prf`, `tls.rand` |
 | `tls.tls13server` | TLS 1.3 server (RFC 8446, task 23, stage S3): ClientHello parsing (`ParseTLS13ServerClientHello`/`ParseTLS13ServerClientHelloMessage`, `ParseTLS13ClientShares`/`TLS13ServerClientShares`, `ParseTLS13ProtocolVersions`) that keeps the raw extensions and refuses duplicated or truncated vectors, and the TLS 1.3-only checks (`CheckTLS13ServerClientHello`); server preference lists and selectors (`TLS13ServerCipherSuites`/`SelectTLS13ServerCipherSuite` for the three AEAD suites, `TLS13ServerGroups`/`SelectTLS13ServerKeyShare` for X25519/P-256/P-384, `TLS13ServerSignatureSchemes`/`SelectTLS13ServerSignatureScheme` for `TRSAKey` and `TECPrivateKey`); builders `BuildTLS13ServerHelloBody`/`BuildTLS13ServerHello` (session-id echo, `supported_versions`, one `key_share`, no HRR random), `BuildTLS13ServerEncryptedExtensionsBody`/`BuildTLS13ServerEncryptedExtensions` (empty `server_name` acknowledgement), `BuildTLS13ServerCertificateBody`/`BuildTLS13ServerCertificate` (TLS 1.3 entry format), `BuildTLS13ServerCertificateVerifyBody`/`BuildTLS13ServerCertificateVerify` plus `SignTLS13ServerCertificateVerify` (RSA-PSS/SHA-256, ECDSA on the key's own curve), `BuildTLS13ServerFinishedBody`/`BuildTLS13ServerFinished`; `CheckTLS13ServerRecordSequenceNumber` (RFC 8446 §5.5); and the high-level `TTLS13Server` (`SetRSACredentials`/`SetECDSACredentials` take ownership of the `tls.privkey` object, `Accept`, `Send`, `Recv`, `Shutdown`, `Close`, `HandshakeDone`, `CipherSuite`, `NegotiatedGroup`, `SignatureScheme`, `PendingBytes`, `CertificateChain`, `TLS12Fallback`/`FallbackUsed`). | `tls.bn`, `tls.ec`, `tls.x25519`, `tls.rsa`, `tls.privkey`, `tls.sha2`, `tls.hmac`, `tls.rand`, `tls.x509`, `tls.tls12`, `tls.tls13`, `tls.tls12server` |
 | `tls.tlssocket` | FPC `sslsockets`-compatible socket handler (`TTLSSocketHandler`) and `ITLSTransport` adapter over a connected socket (`TTLSInetSocketTransport`); on Windows, `Connect` falls back to the system certificate store unless `DisableSystemStore` is set. | `tls.tls12`, `tls.certstore`, `ssockets`, `sslsockets`, `sslbase` |
+| `tls.tlsserversocket` | Layer-4 server socket integration (task 24, stage S4): `TTTLSServerConfig` (DER certificate chain leaf first, exactly one **borrowed** `tls.privkey` key, optional SNI `Host`, advertised-only `ALPN`) with `ServerConfigValidate`/`ServerConfigClear`/`ServerConfigKeyAlgorithm`/`ServerConfigCheckChain`/`ServerConfigCheckHost`/`ServerConfigCheckALPN`/`ServerConfigCheckKey`/`ServerConfigAdvertisesProtocol`; `TTLSTCPServerListener` (`TInetServer` subclass with no `TSocketHandler`, `SO_REUSEADDR` before bind, `Open`/`Close`/`AcceptConnection`/`Listening`); `TTLSServerSocketTransport` (`ITLSTransport` over an accepted socket via `fprecv`/`fpsend`, `select()` readiness wait bounded by `TimeoutMs`, `TLSServerSocketDefaultTimeoutMs = 10000`); and the single-use `TTLSServerSession` (`Accept` — TLS 1.3 through `TTLS13Server` with the TLS 1.2 fallback wired through `TLS12Fallback`, `Send`/`Recv`/`Shutdown`/`Close`, `NegotiatedVersion`/`CipherSuite`/`HandshakeDone`/`FallbackUsed`/`SupportsTLS12`, key cloned once per server). Typed `ETLSServerSocketError` for configuration, listener and socket problems. | `tls.rsa`, `tls.ec`, `tls.x509`, `tls.privkey`, `tls.tls12`, `tls.tls12server`, `tls.tls13server`, `ssockets`, `sockets`, `Classes`, `SysUtils` |
 
 ## Transport abstraction
 
@@ -91,6 +95,10 @@ end;
 - `TTLSInetSocketTransport` (in `tls.tlssocket`) adapts a connected
   `TSocketStream`; it uses `fprecv`/`fpsend` on the file descriptor so that
   it does not recurse through the socket's own `TSSLSocketHandler`.
+- `TTLSServerSocketTransport` (in `tls.tlsserversocket`) adapts an *accepted*
+  `TSocketStream` for the server side: the same `fprecv`/`fpsend` approach, plus a
+  `select()` readiness wait bounded by `TimeoutMs` so a stalled peer cannot hang a
+  session.
 - `TTLSSocketHandler` (in `tls.tlssocket`) is the FPC
   `sslsockets.TSSLSocketHandler`-compatible entry point used by consumers
   (and registered as the default handler).
@@ -405,6 +413,71 @@ detected via its sentinel random and rejected, 0-RTT/early data and PSK
 resumption are not supported, and unknown suites, groups or signature
 schemes are refused.
 
+## Server socket listener
+
+`tls.tlsserversocket` is the layer-4 server side (task 24, stage S4 of
+[`plan-server.md`](plan-server.md)) and the only unit on the server side that
+touches a socket: the layer-3 servers keep speaking through `ITLSTransport`, so a
+handshake stays testable over paired memory streams. Four pieces:
+
+- **Configuration.** `TTTLSServerConfig` holds the certificate chain in DER
+  (leaf first, a managed array the record owns), exactly one private key object
+  imported by `tls.privkey` (`RSAKey` or `ECKey`, **borrowed** — the config never
+  frees it), an optional expected SNI `Host` (RFC 6066 host_name, `''` serves any
+  host) and an advertised-only `ALPN` list (RFC 7301 protocol ids, advertised and
+  never enforced, because neither layer-3 server emits an ALPN extension).
+  `ServerConfigValidate` checks chain, key, host and ALPN before a socket is
+  accepted, so a misconfigured endpoint never consumes a ClientHello it cannot
+  answer; a credential problem is reported as `ETLSServerSocketError`, not as a
+  layer-3 protocol error, because it is a deployment mistake the caller can fix.
+- **Listener.** `TTLSTCPServerListener` subclasses FPC's `TInetServer` with no
+  `TSocketHandler` attached — the TLS session owns the connection, not FPC's
+  handler machinery. `Open` binds with `SO_REUSEADDR` (a restart on the same port
+  does not fail on a lingering `TIME_WAIT`; the setter is a no-op on Windows) and
+  listens with the inherited backlog, `AcceptConnection` waits for one connection
+  and returns it as a `TSocketStream` the caller owns, and `Close` is terminal
+  because `TSocketServer` owns the fd — a restart means a fresh instance, which
+  `SO_REUSEADDR` lets bind the same port. `Accept` is overridden to do a plain
+  `fpAccept` with an EINTR retry and report a failure as `ETLSServerSocketError`
+  instead of `ESocketError`. IPv4 only, one connection per call; concurrency is a
+  host concern.
+- **Accepted-socket transport.** `TTLSServerSocketTransport` is the server-side
+  twin of `tls.tlssocket.TTLSInetSocketTransport`: `fprecv`/`fpsend` on the file
+  descriptor, bypassing `TSocketStream`'s buffered I/O and any handler, and
+  `MSG_NOSIGNAL` on Unix so a broken pipe is an error return rather than a fatal
+  `SIGPIPE`. Every read and write is preceded by a `select()` readiness wait
+  bounded by `TimeoutMs` (`TLSServerSocketDefaultTimeoutMs = 10000`, `0` waits
+  indefinitely), so neither a peer that stops sending nor one that stops reading
+  can hang the accept loop; an expired wait is `TLSTransportError`, never a
+  partial record. Sub-second values reach `select()` as `tv_sec`/`tv_usec`, so
+  they are not subject to the whole-second rounding of `TInetSocket` connect
+  timeouts noted in AGENTS.md. The stream is borrowed — the session frees it.
+- **Session.** `TTLSServerSession` is one accepted connection. It takes ownership
+  of the stream, adapts it, clones the configured key once per server (`TRSAKey`
+  through `FromPrivate`, `TECPrivateKey` through a fresh curve plus a cloned key
+  pair) and hands each clone over, because both layer-3 servers take ownership of
+  the key they are given and are single-use; the config keeps its borrowed key, so
+  one configuration can serve any number of connections. It installs credentials,
+  wires `TTLS13Server.TLS12Fallback` to a `TTLS12Server` with `SupportsTLS13` set
+  and runs `Accept`: version negotiation is the TLS 1.3 server's decision alone —
+  the session never sniffs a ClientHello, and `SupportsTLS12 = False` makes the
+  endpoint TLS 1.3-only, so a ClientHello without a `0x0304` offer gets a fatal
+  `protocol_version` alert. `Send`/`Recv`/`Shutdown`/`Close` delegate to whichever
+  server completed the handshake, and `NegotiatedVersion` (`snvTLS13`/`snvTLS12`),
+  `CipherSuite`, `HandshakeDone` and `FallbackUsed` report the outcome. A refused
+  handshake frees both servers (which releases the key clones, the ephemeral
+  (EC)DHE pairs and every session secret), closes the socket and re-raises the
+  original typed error unchanged; the alert the refusing server wrote stays the
+  peer's only signal, and `Destroy` releases the same set without writing an
+  alert, so a session dropped by an accept loop leaves no half-open socket and no
+  key material behind.
+
+`examples/https_server.pas` is the OpenSSL-free host for this unit: it loads a
+certificate chain (PEM or DER) and a private key through `tls.privkey`, serves
+`GET /` over a `TTLSServerSession`, and answers both `openssl s_client -tls1_3`
+and `-tls1_2`. Keys enter the library only through `tls.privkey` and are never
+serialized back out.
+
 ## Data flow (HTTPS)
 
 ```
@@ -429,7 +502,7 @@ tls.tls13  (HKDF + 1-RTT handshake)                    [task 13]
         +--> tls.aes / tls.chacha20 (AEAD record protection)
 
 tls.tls12server  (server half of the handshake)        [task 22]
-        |  driven through ITLSTransport; the listener is task 24
+        |  driven through ITLSTransport by tls.tlsserversocket [task 24]
         +--> tls.tls12 (records, handshake framing, AEAD,
         |               role-neutral ECDHE/DHE key objects)
         +--> tls.privkey -> tls.rsa / tls.ec (certificate key, SKE signature)
@@ -437,7 +510,7 @@ tls.tls12server  (server half of the handshake)        [task 22]
         +--> tls.rand (server_random, ephemeral (EC)DHE pair)
 
 tls.tls13server  (server half of the 1-RTT handshake)   [task 23]
-        |  driven through ITLSTransport; the listener is task 24
+        |  driven through ITLSTransport by tls.tlsserversocket [task 24]
         +--> tls.tls13 (HKDF key schedule, key_share helpers,
         |               record protection, CertificateVerify
         |               content and Finished helpers)
@@ -447,28 +520,50 @@ tls.tls13server  (server half of the 1-RTT handshake)   [task 23]
         +--> tls.x25519 / tls.ec (server key_share, (EC)DHE secret)
         +--> tls.rand (ServerHello random, ephemeral key pair)
         +--> tls.tls12server (optional TLS 1.2 fallback, task 22)
+
+tls.tlsserversocket  (listener + per-connection session)   [task 24]
+        |  AcceptConnection -> TSocketStream -> TTLSServerSocketTransport
+        |  (ITLSTransport); the session clones the configured key per server
+        +--> ssockets (TInetServer: bind with SO_REUSEADDR, listen, accept)
+        +--> tls.tls13server (TLS 1.3 handshake)
+        |      +--> TLS12Fallback -> tls.tls12server (no 0x0304 offer)
+        +--> tls.privkey -> tls.rsa / tls.ec (key cloned per connection)
 ```
 
-`tls.tls12server` and `tls.tls13server` have no listener yet (task 24):
-`tests/test_tls12server.pas` and `tests/test_tls13server.pas` drive
+`tls.tlsserversocket` (task 24) is the listener both server units were waiting
+for. `tests/test_tls12server.pas` and `tests/test_tls13server.pas` still drive
 `TTLS12Server.Accept`/`TTLS13Server.Accept` over paired in-memory transports
 against the library's own clients, the `ServerKeyExchange` and
 `CertificateVerify` signatures are checked by the client verifiers and, when the
 CLI is available, by `openssl dgst`, and the TLS 1.2 downgrade sentinel of the
 fallback path is read straight out of the ServerHello bytes the server wrote.
+`tests/test_tlsserversocket.pas` runs the same rounds over a real loopback
+socket: `TTLSTCPServerListener` binds a port on 127.0.0.1, a worker thread
+accepts one connection and runs `TTLSServerSession`, and the library's own
+`TTLS13Client`/`TTLS12Client` over `TTLSInetSocketTransport` verifies the
+presented chain against the fixture CA store; refused handshakes are checked on
+the wire for the fatal alert and for a socket that ends, and one heap-traced
+cycle of every path must leave the allocation count unchanged.
 
 The `examples/https_client.pas` program exercises the TLS 1.2 path end to end
-(via `tls.tlssocket`) and `make check-no-openssl` fails if any library or
-example `uses` clause pulls in the FPC OpenSSL bindings. `tls.tls13` is not yet
-wired into `tls.tlssocket`; it is driven directly through `ITLSTransport` by
-`tests/test_tls13_e2e.pas` and `tests/tools/tls13_client.pas`.
+(via `tls.tlssocket`) and `examples/https_server.pas` serves a `GET /` over
+`tls.tlsserversocket`, answering `openssl s_client -tls1_3` and `-tls1_2` (the
+latter through the TLS 1.2 fallback); both are built by `make example`, and
+`make check-no-openssl` fails if any library or example `uses` clause pulls in
+the FPC OpenSSL bindings. `tls.tls13` is not yet wired into `tls.tlssocket`; it
+is driven directly through `ITLSTransport` by `tests/test_tls13_e2e.pas` and
+`tests/tools/tls13_client.pas`.
 
 The tests that need a live TLS server (`test_tls12_e2e`, `test_tls13_e2e`,
 `test_tlssocket`) share `tests/e2e_support.pas`: it generates a throwaway CA
 and leaf certificate with the `openssl` CLI for the run and provides a
 bounded connect, so those tests need neither fixture key material nor an
 unbounded wait. `openssl` remains the only external reference they use, and
-only as a server/interoperability partner.
+only as a server/interoperability partner. `test_tlsserversocket` runs its
+loopback rounds without the CLI: throwaway self-signed certificates built by
+`e2e_support.BuildSelfSignedCertificate`, plus the fixture leaf/CA pair from
+`make fixtures` for the chain-verification rounds, which skip when the
+git-ignored fixture keys are absent.
 
 ## Conventions
 
@@ -476,8 +571,8 @@ only as a server/interoperability partner.
   RTL/FCL units.
 - Errors are typed (`EBNError`, `EASN1Error`, `EKeyImportError` (from
   `EASN1Error`), `EX509Error`, `ECertBundleError`, `TWinCertStoreError`,
-  `ETLS12Error`, `ETLS13Error`, …) and raised on malformed input rather than
-  returning partial data.
+  `ETLS12Error`, `ETLS13Error`, `ETLSServerSocketError`, …) and raised on
+  malformed input rather than returning partial data.
 - Server key material enters the library only through `tls.privkey` and is
   handed on as an object; it is never serialized to disk, logged or embedded.
 - Secret-dependent comparisons are constant-time; secret material is never

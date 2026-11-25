@@ -6,6 +6,8 @@
 #   make build      build the test runner only
 #   make test       run the unit tests
 #   make leaktest   build the runner with heap tracing and run the leak checks
+#   make example    build the OpenSSL-free HTTPS examples: bin/https_client
+#                   and bin/https_server (task 24)
 #   make certgen    build the self-signed certificate generator gen_certs.sh calls
 #   make fixtures   (re)generate tests/fixtures with OpenSSL, Python 3 and certgen
 #   make roots      regenerate src/tlsroots.res from certs/ (FPC fpcres)
@@ -29,6 +31,10 @@ endif
 TESTAPP := $(BIN)/testrunner$(EXEEXT)
 LEAKAPP := $(BIN)/testrunner_leak$(EXEEXT)
 EXAMPLEAPP := $(BIN)/https_client$(EXEEXT)
+# The HTTPS server example (task 24): a fixed GET answer over TLS 1.3 with a
+# TLS 1.2 fallback, driven by src/tls.tlsserversocket.pas. Standalone, like the
+# client and $(CERTGEN): never linked into the library or the test runner.
+SERVEREXAMPLEAPP := $(BIN)/https_server$(EXEEXT)
 # The self-signed certificate generator tests/fixtures/gen_certs.sh calls
 # (task 21). A standalone program, like $(ROOTSGEN): never linked into the
 # library or the test runner.
@@ -112,12 +118,18 @@ build: $(TESTAPP)
 test: $(TESTAPP)
 	$(TESTAPP) --all --format=plain
 
-# Build the OpenSSL-free HTTPS client example.
-example: $(EXAMPLEAPP)
+# Build the OpenSSL-free HTTPS examples: the client and the server (task 24).
+# Each example gets its own unit output directory, so building one never leaves
+# stale units for the other.
+example: $(EXAMPLEAPP) $(SERVEREXAMPLEAPP)
 
 $(EXAMPLEAPP): $(SOURCES)
 	@$(GMKDIR) $(BUILD)/example $(BIN)
 	$(FPC) $(FPCFLAGS) -FU$(BUILD)/example -FE$(BIN) examples/https_client.pas
+
+$(SERVEREXAMPLEAPP): $(SOURCES)
+	@$(GMKDIR) $(BUILD)/example-server $(BIN)
+	$(FPC) $(FPCFLAGS) -FU$(BUILD)/example-server -FE$(BIN) examples/https_server.pas
 
 # Fail if any library or example unit pulls in the FPC OpenSSL bindings.
 # A uses clause may start on the "uses" line itself or on the following ones,
@@ -151,12 +163,17 @@ $(LEAKAPP): $(TESTUNITS) $(TESTS)/testrunner.lpr $(SOURCES) | check-roots-file
 # import paths (PKCS#1, PKCS#8, SEC1, PEM and DER, plus the refusal paths),
 # TTLS12ServerTests the TLS 1.2 handshake, record and shutdown paths and
 # TTLS13ServerTests the TLS 1.3 handshake, record and TLS 1.2 fallback paths.
+# TTLSServerSocketTests covers the layer-4 socket paths (task 24): the listener,
+# the accepted-socket transport and TTLSServerSession over a real loopback
+# connection, including the refused-handshake and vanished-client error paths
+# that must still close the socket and free both cloned keys.
 # A failing suite exits non-zero and stops the target.
 leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TCertVerifyTests --format=plain
 	$(LEAKAPP) --suite=TPrivKeyTests --format=plain
 	$(LEAKAPP) --suite=TTLS12ServerTests --format=plain
 	$(LEAKAPP) --suite=TTLS13ServerTests --format=plain
+	$(LEAKAPP) --suite=TTLSServerSocketTests --format=plain
 
 # Regenerate certificate and DER fixtures. Requires `openssl` and `python3`.
 # certgen is built first: gen_certs.sh calls it for the self-signed server
