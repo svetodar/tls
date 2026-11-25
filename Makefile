@@ -145,11 +145,13 @@ $(LEAKAPP): $(TESTUNITS) $(TESTS)/testrunner.lpr $(SOURCES) | check-roots-file
 # Leak checks run suite by suite: consoletestrunner keeps only the last
 # "--suite=" value it is given, so each suite gets its own invocation.
 # TCertVerifyTests covers the certificate path, TPrivKeyTests the server key
-# import paths (PKCS#1, PKCS#8, SEC1, PEM and DER, plus the refusal paths).
+# import paths (PKCS#1, PKCS#8, SEC1, PEM and DER, plus the refusal paths),
+# TTLS13ServerTests the TLS 1.3 handshake, record and TLS 1.2 fallback paths.
 # A failing suite exits non-zero and stops the target.
 leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TCertVerifyTests --format=plain
 	$(LEAKAPP) --suite=TPrivKeyTests --format=plain
+	$(LEAKAPP) --suite=TTLS13ServerTests --format=plain
 
 # Regenerate certificate and DER fixtures. Requires `openssl` and `python3`.
 # certgen is built first: gen_certs.sh calls it for the self-signed server

@@ -127,8 +127,26 @@ out of scope; unsupported requests must fail loudly, never silently.
   flight (EncryptedExtensions, Certificate, CertificateVerify, Finished),
   verify client Finished, switch to application keys. Reuse
   `TLS13DeriveKeySchedule` and the record layer unchanged.
-- Version negotiation: honour `supported_versions`; offer TLS 1.3; when the
-  deployment also serves TLS 1.2, fall back per S2 (including sentinels).
+- Version negotiation (decided 2026-11-25). `TTLS13Server` reads the
+  ClientHello through a private recording/replay `ITLSTransport` wrapper and
+  decides from `supported_versions` (extension 43):
+  - `0x0304` offered — TLS 1.3 path, never downgraded, even when the client
+    also offers TLS 1.2; a missing/incompatible `key_share` or an unsupported
+    suite/group/scheme is `handshake_failure` (HRR stays out of scope).
+  - `0x0304` absent (extension missing or only lower versions) and a fallback
+    server is configured — the bytes already consumed for the ClientHello are
+    replayed to that `TTLS12Server`, which completes the S2 handshake on the
+    same transport; `TTLS13Server` then delegates
+    `Send`/`Recv`/`Shutdown`/`Close` and reports `FallbackUsed`. Before
+    delegating it sets `TLS12Fallback.SupportsTLS13 := True`, so the TLS 1.2
+    ServerHello random carries the RFC 8446 §4.2.10 `DOWNGRD\x01` sentinel.
+  - `0x0304` absent and no fallback configured — plaintext fatal
+    `protocol_version` alert and `ETLS13Error`; never a silent downgrade.
+  The fallback is a caller-configured, caller-owned `TTLS12Server` exposed as
+  `TTLS13Server.TLS12Fallback`. Injecting it keeps one private-key object per
+  server and avoids duplicating or transferring key ownership; a TLS 1.3-only
+  deployment leaves it nil. Layer 4 (S4) only wires the property and does not
+  sniff ClientHellos itself.
 - HelloRetryRequest: **not implemented** in this milestone — a missing or
   incompatible client `key_share` is rejected with a clear `ETLS13Error`
   and a `handshake_failure` alert, never a silent second ClientHello.
@@ -144,6 +162,16 @@ out of scope; unsupported requests must fail loudly, never silently.
 - **Done when**: 1-RTT handshake succeeds client↔server for
   TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and
   TLS_CHACHA20_POLY1305_SHA256.
+- **Done** (2026-11-25): shipped as `src/tls.tls13server.pas` with
+  `tests/test_tls13server.pas` (`TTLS13ServerTests`, 26 cases). Every builder
+  is parsed back with `tls.tls13`'s own parsers, all nine suite × group
+  handshakes run against `TTLS13Client`, `CertificateVerify` passes the client
+  verifier and independently `openssl dgst`, and the refusals (HRR conditions,
+  unknown suite/group/scheme, malformed inner plaintext, truncated and
+  oversized ClientHello, unprotected alert, post-handshake
+  `KeyUpdate`/`NewSessionTicket`, sequence-number boundary) plus the TLS 1.2
+  fallback with its downgrade sentinel are pinned. `make test`,
+  `make leaktest` and `make check-no-openssl` are green.
 
 ### S4 — Server socket integration (layer 4) — task 24
 
@@ -151,7 +179,8 @@ out of scope; unsupported requests must fail loudly, never silently.
   `tls.tlssocket`): a listener over FPC `ssockets.TInetServer`, an accept
   loop, and a `TTLSServerSession` that wraps `TTLS12Server`/`TTLS13Server`
   on a `TTLSInetSocketTransport`-style adapter. Version selection per
-  connection: try 1.3, fall back to 1.2.
+  connection is the S3 property: bind a configured `TTLS12Server` to
+  `TTLS13Server.TLS12Fallback`; the listener does not sniff ClientHellos.
 - Configuration: certificate chain and private key from PEM files or from
   memory (via S1), optional SNI host, optional ALPN (advertise only).
 - Single-threaded accept loop first; concurrency stays a host concern.

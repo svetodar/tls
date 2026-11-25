@@ -1,7 +1,10 @@
 # task 23 — TLS 1.3 server core (stage S3)
 
-Status: planned. Layer 3. Dependencies: 13 (TLS 1.3 client), 22 (TLS 1.2
-server, for version fallback). Milestone H, stage S3 of `docs/plan-server.md`.
+Status: implemented (Linux x86_64, FPC 3.2.2) — `src/tls.tls13server.pas`,
+`tests/test_tls13server.pas` (26 tests); the acceptance run (`make test`,
+`make leaktest`, `make check-no-openssl`) is green. Layer 3. Dependencies: 13
+(TLS 1.3 client), 22 (TLS 1.2 server, for version fallback). Milestone H,
+stage S3 of `docs/plan-server.md`.
 
 ## Goal
 
@@ -28,9 +31,18 @@ small enough).
   application keys. Record protection reuses
   `TLS13ProtectRecordFragment`/`TLS13UnprotectRecordFragment` and the inner
   plaintext encoding.
-- **Version negotiation**: honour `supported_versions`; offer TLS 1.3; when the
-  deployment also serves TLS 1.2, fall back to task 22 including the downgrade
-  sentinels.
+- **Version negotiation** (decided 2026-11-25): `Accept` reads the
+  `ClientHello` through a private recording/replay `ITLSTransport` wrapper.
+  `supported_versions` containing `0x0304` selects the TLS 1.3 path and is
+  never downgraded. Without `0x0304` a caller-supplied, caller-owned
+  `TLS12Fallback: TTLS12Server` receives the replayed ClientHello and finishes
+  the task 22 handshake on the same transport (with `SupportsTLS13 := True`,
+  so the RFC 8446 §4.2.10 `DOWNGRD\x01` sentinel is written); `Send`/`Recv`/
+  `Shutdown`/`Close` then delegate to it and `FallbackUsed` reports TLS 1.2.
+  With no fallback configured the server refuses with a plaintext fatal
+  `protocol_version` alert and `ETLS13Error`. A missing/incompatible
+  `key_share` after a 1.3 offer is `handshake_failure` and never triggers the
+  fallback.
 - **HelloRetryRequest**: not implemented. A missing or incompatible client
   `key_share` is rejected with a typed `ETLS13Error` and a `handshake_failure`
   alert — never a silent second ClientHello.
@@ -41,17 +53,17 @@ small enough).
 
 ## Acceptance criteria
 
-- [ ] 1-RTT handshake succeeds `TTLS13Client ↔ TTLS13Server` for
+- [x] 1-RTT handshake succeeds `TTLS13Client ↔ TTLS13Server` for
       `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and
       `TLS_CHACHA20_POLY1305_SHA256`, over X25519, P-256 and P-384.
-- [ ] The server `CertificateVerify` is verified by the existing client
+- [x] The server `CertificateVerify` is verified by the existing client
       verifier and independently by `openssl dgst`/`openssl verify`; the
       traffic secrets of the run match the RFC 8448 trace method already used
       by the client tests.
-- [ ] Rejections are explicit: HelloRetryRequest conditions, unknown suite /
+- [x] Rejections are explicit: HelloRetryRequest conditions, unknown suite /
       group / signature scheme, malformed inner plaintext, sequence-number
       boundary, oversized record.
-- [ ] `make test` and `make leaktest` green.
+- [x] `make test` and `make leaktest` green.
 
 ## References
 

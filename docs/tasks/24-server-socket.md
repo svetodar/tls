@@ -18,9 +18,10 @@ OpenSSL-free HTTPS server example.
 - **Listener**: a `TInetServer`-based listener from FPC `ssockets`, an accept
   loop, and a `TTLSInetSocketTransport` adapter implementing `ITLSTransport`
   (the layer-3 servers stay transport-agnostic).
-- **`TTLSServerSession`**: wraps `TTLS13Server` with a TLS 1.2 fallback per
-  `supported_versions`; `Accept`, `Send`, `Recv`, `Close`; sends an alert and
-  closes cleanly on a failed handshake.
+- **`TTLSServerSession`**: wraps `TTLS13Server`; the TLS 1.2 fallback is the
+  task 23 `TLS12Fallback` property fed from the session configuration (the
+  session does not sniff ClientHellos itself); `Accept`, `Send`, `Recv`,
+  `Close`; sends an alert and closes cleanly on a failed handshake.
 - **Configuration**: certificate chain and private key from PEM files or from
   memory (task 21), optional SNI host, optional ALPN (advertised only, never
   enforced). Configuration is passed in by the consumer; the library reads no
