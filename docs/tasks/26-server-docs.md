@@ -1,7 +1,7 @@
 # task 26 — server docs and API surface (stage S6)
 
-Status: planned. Documentation. Dependencies: 21–25. Milestone H, stage S6 of
-`docs/plan-server.md`.
+Status: done (2026-12-01). Documentation. Dependencies: 21–25. Milestone H,
+stage S6 of `docs/plan-server.md`.
 
 ## Goal
 
@@ -25,11 +25,11 @@ layers, data flow, scope and the milestone record.
 
 ## Acceptance criteria
 
-- [ ] Every new public unit appears in the README unit table and in
+- [x] Every new public unit appears in the README unit table and in
       `docs/architecture.md` with its dependencies.
-- [ ] The layer diagram in `AGENTS.md`, `docs/plan.md` and
+- [x] The layer diagram in `AGENTS.md`, `docs/plan.md` and
       `docs/architecture.md` agrees with the actual `uses` clauses.
-- [ ] `docs/progress.md` records the milestone H test counts and the
+- [x] `docs/progress.md` records the milestone H test counts and the
       independent references used.
-- [ ] No doc claims a capability that is not implemented (resumption, HRR,
+- [x] No doc claims a capability that is not implemented (resumption, HRR,
       mutual TLS, ALPN enforcement, threading).

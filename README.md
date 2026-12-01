@@ -20,7 +20,7 @@ The library targets **FPC 3.2.2** and is written in plain Object Pascal
 | E | integration: TLS socket layer, drop-in replacement for OpenSSL | done |
 | F | TLS 1.3 client (1-RTT, AEAD, HKDF, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server: key import (21), TLS 1.2 server core (22), TLS 1.3 server (23), listener (24) | in progress — `docs/plan-server.md`: tasks 21, 22, 23 and 24 done |
+| H | TLS server: key import (21), TLS 1.2 server core (22), TLS 1.3 server (23), listener (24), interop (25), docs (26) | done — `docs/plan-server.md`: tasks 21–25 shipped (`tls.privkey`, `tls.tls12server`, `tls.tls13server`, `tls.tlsserversocket`, `TServerE2ETests`); task 26 is the docs completion of stage S6 |
 
 TLS 1.2 and TLS 1.3 currently interoperate end to end with a real TLS
 server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
@@ -28,19 +28,29 @@ server (`openssl s_server`): TLS 1.2 with ECDHE-RSA and ECDHE-ECDSA suites
 `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256` (ECDSA or
 RSA-PSS CertificateVerify), with the X25519, secp256r1 and secp384r1
 groups. A complete HTTPS client can be built on top of the library without
-system OpenSSL (see `examples/https_client.pas`). The TLS 1.2 server core is
-also in place (task 22, `tls.tls12server`): `TTLS12Server` accepts RFC 5246
-handshakes over `ITLSTransport` for ECDHE/DHE + AEAD suites, and the TLS 1.3
-server core follows it (task 23, `tls.tls13server`): `TTLS13Server` drives the
-RFC 8446 1-RTT handshake for the same three AEAD suites with the X25519,
-secp256r1 and secp384r1 groups, and hands a non-TLS-1.3 ClientHello to a
-configured `TTLS12Server`. The listener of milestone H is in place too
-(task 24, `tls.tlsserversocket`): `TTLSTCPServerListener` binds a TCP port with
-`SO_REUSEADDR`, and `TTLSServerSession` runs one handshake per accepted
-connection — TLS 1.3, or TLS 1.2 through the fallback — over a socket transport
-whose readiness wait is bounded by `select()`; `examples/https_server.pas`
-answers `openssl s_client -tls1_3` and `-tls1_2` with an `HTTP/1.0 200 OK`
-response. Renegotiation, TLS 1.0/1.1, CBC cipher suites and
+system OpenSSL (see `examples/https_client.pas`). The server side of milestone
+H is shipped: server key material enters through `tls.privkey` (task 21);
+`TTLS12Server` (`tls.tls12server`, task 22) accepts RFC 5246 handshakes over
+`ITLSTransport` for ECDHE/DHE + AEAD suites; `TTLS13Server`
+(`tls.tls13server`, task 23) drives the RFC 8446 1-RTT handshake for the same
+three AEAD suites with the X25519, secp256r1 and secp384r1 groups and hands a
+non-TLS-1.3 ClientHello to a configured `TTLS12Server`;
+`TTLSTCPServerListener` (`tls.tlsserversocket`, task 24) binds a TCP port with
+`SO_REUSEADDR` and `TTLSServerSession` runs one handshake per accepted
+connection — TLS 1.3, or TLS 1.2 through the fallback — over a socket
+transport whose readiness wait is bounded by `select()`. Connections are
+served sequentially, one handshake per session. Verified against
+`openssl s_client` (Linux x86_64, FPC 3.2.2): `examples/https_server.pas`
+answers `GET /` with `HTTP/1.0 200 OK` under TLS 1.3
+(`TLS_AES_128_GCM_SHA256`) and under the TLS 1.2 fallback
+(`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_…` for the ECDSA
+fixture); with `--tls13-only` it sends a fatal `protocol_version` alert
+(number 70) to a `-tls1_2` client and keeps serving the next TLS 1.3 request.
+The interop rounds of `tests/test_server_e2e.pas` (task 25) drive
+`openssl s_client -tls1_2` and `-tls1_3` against the library listener over
+every supported suite and group with RSA and ECDSA server keys, and check the
+chain the server presents and its handshake signatures with `openssl verify`
+and `openssl dgst`. Renegotiation, TLS 1.0/1.1, CBC cipher suites and
 static-RSA key exchange stay out of scope, as do PSK resumption, 0-RTT,
 `NewSessionTicket`/`KeyUpdate`, HelloRetryRequest, mutual TLS and ALPN
 enforcement; unsupported requests are rejected with a clear error.

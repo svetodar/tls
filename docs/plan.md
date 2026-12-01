@@ -147,9 +147,12 @@ acceptance criteria for the whole milestone.
   server state machines (`TTLS12Server`, `TTLS13Server`) over `ITLSTransport`,
   a layer-4 listener with an HTTPS server example, and interop with
   `openssl s_client`. Planned in [`plan-server.md`](plan-server.md), stage per
-  stage: S1 keys, S2 TLS 1.2, S3 TLS 1.3, S4 socket, S5 interop, S6 docs. Scope
-  adopted 2026-11-24; no server code yet. Renegotiation, PSK resumption, 0-RTT,
-  HelloRetryRequest, `NewSessionTicket`/`KeyUpdate`, mutual TLS and ALPN
+  stage: S1 keys (**Done** 2026-11-24, task 21), S2 TLS 1.2 (**Done** 2026-11-25,
+  task 22), S3 TLS 1.3 (**Done** 2026-11-25, task 23), S4 socket (**Done**
+  2026-11-25, task 24), S5 interop (**Done** 2026-11-26, task 25), S6 docs
+  (**Done** 2026-12-01, task 26). Scope adopted 2026-11-24; tasks 21–25 are
+  shipped and task 26 completes the documentation. Renegotiation, PSK resumption,
+  0-RTT, HelloRetryRequest, `NewSessionTicket`/`KeyUpdate`, mutual TLS and ALPN
   enforcement stay out of scope and are rejected loudly.
 
 ## Risks

@@ -85,6 +85,12 @@ out of scope; unsupported requests must fail loudly, never silently.
   variants) parsed and matched against published modulus/public-point
   values; sign/verify round-trip; truncated/garbage PEM rejected loudly.
 - **Done when**: fixtures load, published values match, `make test` green.
+- **Done** (2026-11-24): shipped as `src/tls.privkey.pas` with
+  `tests/test_privkey.pas` (`TPrivKeyTests`, 16 cases). openssl-generated
+  RSA 2048, P-256 and P-384 keys in PEM, PKCS#1, PKCS#8 and SEC1 forms parse
+  to the published modulus/public-point values, sign/verify round-trips pass,
+  and malformed or truncated input raises a typed `EKeyImportError` instead of
+  a partial key.
 
 ### S2 — TLS 1.2 server core (layer 3) — task 22
 
@@ -115,6 +121,14 @@ out of scope; unsupported requests must fail loudly, never silently.
 - **Done when**: `TTLS12Client ↔ TTLS12Server` over memory streams
   exchanges application data for ECDHE-RSA and ECDHE-ECDSA AES-GCM and
   ChaCha20-Poly1305 suites.
+- **Done** (2026-11-25): shipped as `src/tls.tls12server.pas` with
+  `tests/test_tls12server.pas` (`TTLS12ServerTests`, 41 cases).
+  `TTLS12Client ↔ TTLS12Server` over memory streams exchange application data
+  for ECDHE-RSA and ECDHE-ECDSA AES-GCM and ChaCha20-Poly1305 suites, EMS and
+  the RFC 8446 §4.2.10 downgrade sentinel are pinned, `ServerKeyExchange`
+  signatures are checked by the client verifier and by `openssl dgst`, and the
+  refusals (CBC, static-RSA, unknown suite/version, truncated ClientHello, bad
+  ClientKeyExchange, oversized records) fail with typed errors and alerts.
 
 ### S3 — TLS 1.3 server core (layer 3) — task 23
 
@@ -188,6 +202,13 @@ out of scope; unsupported requests must fail loudly, never silently.
   TLS 1.2 and 1.3.
 - **Done when**: the example serves a real `openssl s_client` request and
   the library's own client over a real socket.
+- **Done** (2026-11-25): shipped as `src/tls.tlsserversocket.pas` with
+  `tests/test_tlsserversocket.pas` (`TTLSServerSocketTests`, 15 cases). The
+  listener wraps `TTLS13Server` over a `TTLSInetServer` adapter, binds a
+  configured `TTLS12Server` to `TTLS13Server.TLS12Fallback` (no ClientHello
+  sniffing in layer 4), and `examples/https_server.pas` serves a fixed GET
+  response to `openssl s_client` and to the library's own client over a real
+  socket.
 
 ### S5 — Interop and end-to-end tests — task 25
 
@@ -203,6 +224,12 @@ out of scope; unsupported requests must fail loudly, never silently.
   (CertificateRequest + client chain verification), TLS 1.3
   NewSessionTicket/PSK resumption, HelloRetryRequest, ALPN enforcement.
 - **Done when**: interop tests pass wherever `openssl` is available.
+- **Done** (2026-11-26): shipped as `tests/test_server_e2e.pas`
+  (`TServerE2ETests`, 61 cases) — the listener is driven by `openssl s_client`
+  for TLS 1.3 and TLS 1.2 with RSA and ECDSA server keys, `openssl verify`
+  and `openssl dgst` check the handshake signatures, the library's own client
+  runs over a loopback socket with multi-record application data, and
+  `make leaktest` stays allocation-neutral on the server paths.
 
 ### S6 — Docs and API surface — task 26
 
@@ -210,6 +237,13 @@ out of scope; unsupported requests must fail loudly, never silently.
   section for the server), `docs/progress.md` (milestone H notes),
   `README.md` unit table, task-spec statuses.
 - **Done when**: docs match the shipped API.
+- **Done** (2026-12-01): docs brought in line with the shipped API —
+  `docs/architecture.md` lists `tls.privkey`, `tls.tls12server`,
+  `tls.tls13server` and `tls.tlsserversocket` with their dependencies and the
+  accept→handshake→data→`close_notify` flow, `docs/progress.md` records the
+  milestone-H test counts and independent references, `README.md`,
+  `docs/plan.md` and `AGENTS.md` describe the server as shipped, and the task
+  specs 21–26 are marked done.
 
 ## Task mapping
 

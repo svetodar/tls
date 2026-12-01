@@ -15,18 +15,19 @@ them.
 | E | integration: TLS socket layer, OpenSSL-free HTTPS client | done |
 | F | TLS 1.3 client (RFC 8446, 1-RTT, HKDF, AEAD-only, X25519) | done |
 | G | trust sources: Windows system store, embedded root bundle | done |
-| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | in progress — stages S1 (key import, `tls.privkey`), S2 (TLS 1.2 server core, `tls.tls12server`), S3 (TLS 1.3 server core, `tls.tls13server`), S4 (server socket listener and interop, `tls.tlsserversocket`) and S5 (server interop and end-to-end tests, `tests/test_server_e2e.pas`) done; S6 planned (`docs/plan-server.md`) |
+| H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | done — stages S1 (`tls.privkey`, 2026-11-24), S2 (`tls.tls12server`, 2026-11-25), S3 (`tls.tls13server`, 2026-11-25), S4 (`tls.tlsserversocket`, 2026-11-25) and S5 (`tests/test_server_e2e.pas`, 2026-11-26) shipped; S6 (docs, task 26, 2026-12-01) closes the milestone (`docs/plan-server.md`) |
 
 Test suite: `make test` → **561 tests, 0 errors, 0 failures** (FPC
 3.2.2); `make check-no-openssl` → no OpenSSL unit references; `make leaktest`
 → `TCertVerifyTests`, `TPrivKeyTests`, `TTLS12ServerTests`,
 `TTLS13ServerTests`, `TTLSServerSocketTests` and `TServerE2ETests` green with
-no unfreed block at exit. The four server suites total 143 tests (61 + 41 +
-26 + 15). The end-to-end tests drive a real `openssl s_server` and are skipped
-when the `openssl` CLI is unavailable; the server interop rounds drive
-`openssl s_client` against the library server — `bin/https_server` and the
-loopback listener of `tests/test_server_e2e.pas` — and skip the same way; the
-network-required test to `example.com` only runs when `TLS_TEST_NETWORK=1`.
+`0 unfreed memory blocks` at exit. The five server suites total 143 tests
+(16 + 41 + 26 + 15 + 61). The end-to-end tests drive a real `openssl s_server`
+and are skipped when the `openssl` CLI is unavailable; the server interop
+rounds drive `openssl s_client` against the library server — `bin/https_server`
+and the loopback listener of `tests/test_server_e2e.pas` — and skip the same
+way; the network-required test to `example.com` only runs when
+`TLS_TEST_NETWORK=1`.
 
 ## Merge: wip/subag-tls-transport into main (2026-10-16)
 
@@ -402,8 +403,9 @@ clients it takes an `ITLSTransport` and nothing else — no socket, no file —
 and it receives its key material only as objects from `tls.privkey`.
 `TTLS12Server` runs the whole handshake in `Accept` and then mirrors
 `TTLS12Client` with `Send`/`Recv`/`Shutdown`/`Close`. All of it is exercised by
-`tests/test_tls12server.pas` (`TTLS12ServerTests`, 29 cases) against the
-library's own client over paired in-memory transports.
+`tests/test_tls12server.pas` (`TTLS12ServerTests`, 29 cases at this stage — 41
+after task 25 added the DHE, P-384, AES-256-GCM and extension-negotiation
+rounds) against the library's own client over paired in-memory transports.
 
 - **What both roles share lives in `tls.tls12`.** The ephemeral key objects
   became role-neutral: `TTLS12ECDHEKey` and `TTLS12DHEKey` generate their own
@@ -846,6 +848,49 @@ State of the acceptance checks (Linux x86_64, FPC 3.2.2):
 - Every `openssl s_client`, `verify` and `dgst` round is skipped with an
   explicit message when the CLI is unavailable; none was deleted or weakened to
   get green.
+
+## Milestone H — TLS server (done, 2026-12-01)
+
+Milestone H (`docs/plan-server.md`, tasks 21–26) is shipped. The server reuses
+the client's primitives and record/handshake plumbing and adds four units plus
+one test suite:
+
+- **Shipped units.** `tls.privkey` (layer 2, task 21, 2026-11-24) — PEM, PKCS#1,
+  PKCS#8 and SEC1 readers, the only entry point for server key material;
+  `tls.tls12server` (layer 3, task 22, 2026-11-25) — the RFC 5246 server core,
+  with the `DOWNGRD\x01` downgrade sentinel when the deployment supports 1.3;
+  `tls.tls13server` (layer 3, task 23, 2026-11-25) — the RFC 8446 1-RTT server
+  core and its TLS 1.2 fallback; `tls.tlsserversocket` (layer 4, task 24,
+  2026-11-25) — listener, accepted-socket transport and per-connection session,
+  demonstrated by `examples/https_server.pas`; `tests/test_server_e2e.pas`
+  (task 25, 2026-11-26) — interop against an independent reference. Task 26
+  (2026-12-01) is the documentation completion: README, `docs/architecture.md`,
+  `docs/plan.md`, `docs/plan-server.md` and this file.
+- **Tests.** 16 `TPrivKeyTests`, 41 `TTLS12ServerTests` (29 from task 22 plus 12
+  from task 25), 26 `TTLS13ServerTests`, 15 `TTLSServerSocketTests` and 61
+  `TServerE2ETests` — 143 server tests out of the 561 in the suite.
+- **Independent references.** Handshake signatures are checked by
+  `openssl dgst -verify` against the public key the peer actually received
+  (`ServerKeyExchange` for TLS 1.2, `CertificateVerify` for TLS 1.3), the chain
+  the server presents by `openssl verify` against the fixture CA, and the whole
+  handshake by `openssl s_client` (`-tls1_2` and `-tls1_3`, RSA and ECDSA server
+  keys, SNI and EMS read out of `-tlsextdebug`). Nothing is asserted against our
+  own output alone; every such round is skipped with an explicit message when
+  the CLI is unavailable, and none was deleted or weakened.
+- **`make leaktest`.** Six suites — `TCertVerifyTests` (62), `TPrivKeyTests`
+  (16), `TTLS12ServerTests` (41), `TTLS13ServerTests` (26),
+  `TTLSServerSocketTests` (15) and `TServerE2ETests` (61), one invocation each —
+  pass with 0 failures and `0 unfreed memory blocks`; a completed handshake and
+  a refused one leave the heap allocation-neutral.
+- **Limitations (out of scope, refused loudly).** Renegotiation, TLS 1.0/1.1,
+  CBC and static-RSA suites, PSK resumption, 0-RTT/early data,
+  `NewSessionTicket`, `KeyUpdate`, HelloRetryRequest, mutual TLS (client
+  certificates), ALPN enforcement and OCSP stapling are not implemented. The
+  server sends an empty `session_id`, advertises ALPN without enforcing it,
+  refuses encrypted private keys instead of decrypting them, and the listener
+  serves one connection at a time in a single-threaded loop. Unsupported suites,
+  groups, schemes and versions raise a typed error and a fatal alert — never a
+  silent misbehaviour.
 
 ## Verified vectors
 

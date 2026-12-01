@@ -1,7 +1,7 @@
 # task 22 — TLS 1.2 server core (stage S2)
 
 Status: implemented (Linux x86_64, FPC 3.2.2) — `src/tls.tls12server.pas`,
-`tests/test_tls12server.pas` (29 tests); the acceptance run (`make test`,
+`tests/test_tls12server.pas` (41 tests); the acceptance run (`make test`,
 `make leaktest`, `make check-no-openssl`) is recorded in `docs/progress.md`.
 Layer 3. Dependencies: 12 (TLS 1.2 client), 21 (private-key import).
 Milestone H, stage S2 of `docs/plan-server.md`.
@@ -45,17 +45,17 @@ small enough; the state machine lives in its own unit either way).
 
 ## Acceptance criteria
 
-- [ ] `TTLS12Client ↔ TTLS12Server` over paired memory streams completes the
+- [x] `TTLS12Client ↔ TTLS12Server` over paired memory streams completes the
       handshake and exchanges application data for ECDHE-RSA and ECDHE-ECDSA
       with AES-GCM and with ChaCha20-Poly1305.
-- [ ] Key-block and `verify_data` values are the ones already pinned by the
+- [x] Key-block and `verify_data` values are the ones already pinned by the
       RFC 5246 tests; the server's `ServerKeyExchange` signature is verified by
       the existing client verifier **and** independently by
       `openssl dgst`/`openssl verify` on the fixture.
-- [ ] Boundary cases fail loudly: unsupported suite, truncated ClientHello,
+- [x] Boundary cases fail loudly: unsupported suite, truncated ClientHello,
       bad ClientKeyExchange, oversized record, unknown version, alert sent, no
       half-open session.
-- [ ] `make test` and `make leaktest` green; heap allocation-neutral across a
+- [x] `make test` and `make leaktest` green; heap allocation-neutral across a
       handshake.
 
 ## References

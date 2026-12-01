@@ -73,7 +73,9 @@ The library is layered bottom-up; a layer may only depend on layers below it:
 - The library must not know about its consumers. No host-specific unit names,
   paths, messages or configuration.
 - Both sides of TLS are in scope: the client (milestones D, E, F) and the
-  server (milestone H, planned in `docs/plan-server.md`). Renegotiation,
+  server (milestone H, `docs/plan-server.md` — shipped: tasks 21–25 delivered
+  `tls.privkey`, `tls.tls12server`, `tls.tls13server` and
+  `tls.tlsserversocket`; task 26 is the docs stage). Renegotiation,
   TLS 1.0/1.1, CBC cipher suites and static-RSA key exchange stay out of
   scope, and so do PSK resumption, 0-RTT/early data, `NewSessionTicket`,
   `KeyUpdate`, HelloRetryRequest, mutual TLS (client certificates), ALPN
