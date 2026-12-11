@@ -20,6 +20,9 @@ it:
     tls13server                    (server side — task 23)
 [4] tls.tlssocket                (client socket handler — task 14)
     tls.tlsserversocket          (server listener — task 24)
+    tls.httpcore                 (transport-independent HTTP/1.1 core — task 27)
+    tls.httpserver               (HTTPS server integration — task 27,
+                                  sits on tls.tlsserversocket, no socket of its own)
     examples                     (https_client, https_server)
 ```
 
@@ -46,7 +49,14 @@ ClientHello offers no TLS 1.3. The layer-4 listener `tls.tlsserversocket`
 (task 24, stage S4 of milestone H — [`plan-server.md`](plan-server.md)) completes
 the server side: it binds a TCP port, accepts one connection at a time, adapts the
 accepted socket to `ITLSTransport` and runs `TTLS13Server` with a `TTLS12Server`
-fallback per connection, so no layer-3 unit ever sees a socket.
+fallback per connection, so no layer-3 unit ever sees a socket. The HTTP layer
+sits on top of the listener, not beside it: `tls.httpcore` (task 27, stage S7)
+is a transport-independent HTTP/1.1 core that reads and writes through its own
+`IHTTPByteTransport` (modelled on `ITLSTransport`) and never touches a socket or
+a file, and `tls.httpserver` adapts a completed `TTLSServerSession` from
+`tls.tlsserversocket` to that interface and runs the thread-per-connection
+accept loop — every byte of HTTP parsing and serialization stays in
+`tls.httpcore`, and no HTTP unit binds a port or accepts a socket itself.
 
 ## Units
 
@@ -75,6 +85,8 @@ fallback per connection, so no layer-3 unit ever sees a socket.
 | `tls.tls13server` | TLS 1.3 server (RFC 8446, task 23, stage S3): ClientHello parsing (`ParseTLS13ServerClientHello`/`ParseTLS13ServerClientHelloMessage`, `ParseTLS13ClientShares`/`TLS13ServerClientShares`, `ParseTLS13ProtocolVersions`) that keeps the raw extensions and refuses duplicated or truncated vectors, and the TLS 1.3-only checks (`CheckTLS13ServerClientHello`); server preference lists and selectors (`TLS13ServerCipherSuites`/`SelectTLS13ServerCipherSuite` for the three AEAD suites, `TLS13ServerGroups`/`SelectTLS13ServerKeyShare` for X25519/P-256/P-384, `TLS13ServerSignatureSchemes`/`SelectTLS13ServerSignatureScheme` for `TRSAKey` and `TECPrivateKey`); builders `BuildTLS13ServerHelloBody`/`BuildTLS13ServerHello` (session-id echo, `supported_versions`, one `key_share`, no HRR random), `BuildTLS13ServerEncryptedExtensionsBody`/`BuildTLS13ServerEncryptedExtensions` (empty `server_name` acknowledgement), `BuildTLS13ServerCertificateBody`/`BuildTLS13ServerCertificate` (TLS 1.3 entry format), `BuildTLS13ServerCertificateVerifyBody`/`BuildTLS13ServerCertificateVerify` plus `SignTLS13ServerCertificateVerify` (RSA-PSS/SHA-256, ECDSA on the key's own curve), `BuildTLS13ServerFinishedBody`/`BuildTLS13ServerFinished`; `CheckTLS13ServerRecordSequenceNumber` (RFC 8446 §5.5); and the high-level `TTLS13Server` (`SetRSACredentials`/`SetECDSACredentials` take ownership of the `tls.privkey` object, `Accept`, `Send`, `Recv`, `Shutdown`, `Close`, `HandshakeDone`, `CipherSuite`, `NegotiatedGroup`, `SignatureScheme`, `PendingBytes`, `CertificateChain`, `TLS12Fallback`/`FallbackUsed`). | `tls.bn`, `tls.ec`, `tls.x25519`, `tls.rsa`, `tls.privkey`, `tls.sha2`, `tls.hmac`, `tls.rand`, `tls.x509`, `tls.tls12`, `tls.tls13`, `tls.tls12server` |
 | `tls.tlssocket` | FPC `sslsockets`-compatible socket handler (`TTLSSocketHandler`) and `ITLSTransport` adapter over a connected socket (`TTLSInetSocketTransport`); on Windows, `Connect` falls back to the system certificate store unless `DisableSystemStore` is set. | `tls.tls12`, `tls.certstore`, `ssockets`, `sslsockets`, `sslbase` |
 | `tls.tlsserversocket` | Layer-4 server socket integration (task 24, stage S4): `TTTLSServerConfig` (DER certificate chain leaf first, exactly one **borrowed** `tls.privkey` key, optional SNI `Host`, advertised-only `ALPN`) with `ServerConfigValidate`/`ServerConfigClear`/`ServerConfigKeyAlgorithm`/`ServerConfigCheckChain`/`ServerConfigCheckHost`/`ServerConfigCheckALPN`/`ServerConfigCheckKey`/`ServerConfigAdvertisesProtocol`; `TTLSTCPServerListener` (`TInetServer` subclass with no `TSocketHandler`, `SO_REUSEADDR` before bind, `Open`/`Close`/`AcceptConnection`/`Listening`); `TTLSServerSocketTransport` (`ITLSTransport` over an accepted socket via `fprecv`/`fpsend`, `select()` readiness wait bounded by `TimeoutMs`, `TLSServerSocketDefaultTimeoutMs = 10000`); and the single-use `TTLSServerSession` (`Accept` — TLS 1.3 through `TTLS13Server` with the TLS 1.2 fallback wired through `TLS12Fallback`, `Send`/`Recv`/`Shutdown`/`Close`, `NegotiatedVersion`/`CipherSuite`/`HandshakeDone`/`FallbackUsed`/`SupportsTLS12`, key cloned once per server). Typed `ETLSServerSocketError` for configuration, listener and socket problems. | `tls.rsa`, `tls.ec`, `tls.x509`, `tls.privkey`, `tls.tls12`, `tls.tls12server`, `tls.tls13server`, `ssockets`, `sockets`, `Classes`, `SysUtils` |
+| `tls.httpcore` | Transport-independent HTTP/1.1 core (task 27, stage S7): request/response records (`THTTPServerRequest`, `THTTPServerResponse`, `THTTPHeaders` with case-insensitive lookup, deep-copy on assign); parsing (`ParseRequestLine`/`ParseHeaderBlock`/`ParseRequest` — request line, header block up to CRLFCRLF, body by `Content-Length`; obs-fold, pipelining and oversized input rejected); the keep-alive rule (`DecideKeepAlive` — HTTP/1.1 defaults to keep-alive, HTTP/1.0 needs an explicit header); serialization (`SerializeResponse`/`SerializeRequest`, `WriteResponse` with guaranteed framing); the abstract `IHTTPByteTransport` (`Read`/`Write` only, no `BytesAvailable`) with a `TStream` adapter (`THTTPStreamTransport`) for in-memory tests. Explicit limits (`HTTPMaxHeaderCount`/`HTTPMaxLineBytes`/`HTTPMaxHeaderNameBytes`/`HTTPMaxHeaderValueBytes`/`HTTPMaxURIBytes`/`HTTPMaxHeaderBlockBytes`/`HTTPMaxBodyBytes`) raise the typed `EHTTPError` (`THTTPErrorKind`), never a partial record. No socket, no file, no TLS knowledge. | `Classes`, `SysUtils` |
+| `tls.httpserver` | HTTPS server integration (task 27, stage S7): the only HTTP-side unit that touches a socket, and only through `tls.tlsserversocket` — it never parses a protocol byte and never binds a port itself beyond that listener. `THTTPServerConfig` (binds a `TTTLSServerConfig` — DER chain leaf first, borrowed key, SNI `Host`, advertised-only `ALPN` — with `BindHost`/`Port`/`TimeoutMs`) validated by `HTTPServerConfigValidate`/`HTTPServerConfigClear`; the handler contract (`IHTTPHandler` preferred, `THTTPHandlerFunc` + the `HTTPHandler` adapter as convenience); `THTTPSessionTransport` (an `IHTTPByteTransport` over a completed `TTLSServerSession`, so the whole HTTP core runs on the encrypted channel); `ServeHTTPConnection` (one connection end to end: handshake, the parse → `HandleRequest` → `WriteResponse` keep-alive loop, `EHTTPError` answered with a matching 4xx/5xx and `Connection: close`, the session freed on every path); and the thread-per-connection `THTTPServer` (`Start`/`Stop`/`Listening`/`Port`, `THTTPConnectionThread` workers, `Stop` idempotent and joins every thread before returning). Typed `EHTTPServerError` for HTTP-half configuration; TLS-half problems surface unchanged as `ETLSServerSocketError`. | `tls.httpcore`, `tls.tlsserversocket`, `ssockets`, `Classes`, `SysUtils` |
 
 ## Transport abstraction
 
@@ -485,6 +497,43 @@ certificate chain (PEM or DER) and a private key through `tls.privkey`, serves
 and `-tls1_2`. Keys enter the library only through `tls.privkey` and are never
 serialized back out.
 
+## HTTP server
+
+`tls.httpcore` and `tls.httpserver` are the layer-4 HTTP pair (task 27, stage
+S7 of [`plan-server.md`](plan-server.md)). The HTTP layer sits **on top of**
+the TLS server socket, not beside it, and neither unit talks to a socket or a
+file directly:
+
+- `tls.httpcore` is the whole protocol: request parsing (request line, header
+  block up to CRLFCRLF, body by `Content-Length`), the keep-alive rule,
+  response serialization and the typed `EHTTPError` with explicit limits. Its
+  I/O goes through its own `IHTTPByteTransport` (`Read`/`Write`, modelled on
+  `ITLSTransport`), so the parser is testable over paired memory streams and
+  knows nothing about TLS or sockets.
+- `tls.httpserver` is the integration: it adapts a completed
+  `TTLSServerSession` from `tls.tlsserversocket` to `IHTTPByteTransport`
+  (`THTTPSessionTransport`), so every protocol byte travels on the encrypted
+  channel, and it owns the only socket handling on the HTTP side —
+  `TTLSTCPServerListener` accepts and `THTTPServer` runs the thread-per-
+  connection accept loop. Protocol logic never lives here.
+
+Deliberate simplifications, all failing loudly with `EHTTPError` rather than
+misbehaving silently:
+
+- **Bodies are `Content-Length` only.** Any `Transfer-Encoding` other than
+  the no-op `identity` — including `chunked` — is rejected
+  (`ecUnsupportedTransferEncoding`) before a body byte is read.
+- **`CONNECT` is refused by the core** (`ecUnsupportedMethod`); unknown
+  methods pass through to the handler, which answers 405.
+- **`Upgrade` headers and `multipart/` bodies are rejected**
+  (`ecUpgradeUnsupported` / `ecMultipartBody`), and **pipelined requests are
+  refused** (`ecPipelining`) via the server-side read-ahead check.
+- **No content coding** (gzip/deflate), **no cookie parsing, no URL
+  decoding** (the target is kept verbatim) and no HTTP/2; HTTP/1.0 parses
+  fine but needs an explicit `Connection: keep-alive` to stay open.
+- ALPN remains advertised-only, exactly as in `tls.tlsserversocket`; the
+  HTTP layer does not enforce a negotiated protocol.
+
 ## Data flow (HTTPS)
 
 ```
@@ -535,6 +584,14 @@ tls.tlsserversocket  (listener + per-connection session)   [task 24]
         +--> tls.tls13server (TLS 1.3 handshake)
         |      +--> TLS12Fallback -> tls.tls12server (no 0x0304 offer)
         +--> tls.privkey -> tls.rsa / tls.ec (key cloned per connection)
+
+tls.httpserver  (HTTPS endpoint: config, handler, thread-per-connection) [task 27]
+        |  THTTPServer -> TTLSTCPServerListener (accepts; the only socket
+        |  handling on the HTTP side) -> TTLSServerSession (TLS)
+        |  THTTPSessionTransport = IHTTPByteTransport over the encrypted
+        |  session, so httpcore never sees a socket
+        +--> tls.httpcore (parse -> handler -> serialize, keep-alive loop)
+        +--> tls.tlsserversocket (TTTLSServerConfig, session) [task 24]
 ```
 
 `tls.tlsserversocket` (task 24) is the listener both server units were waiting

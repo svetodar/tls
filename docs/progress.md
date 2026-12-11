@@ -17,12 +17,13 @@ them.
 | G | trust sources: Windows system store, embedded root bundle | done |
 | H | TLS server: key import, TLS 1.2/1.3 server, listener, interop | done — stages S1 (`tls.privkey`, 2026-11-24), S2 (`tls.tls12server`, 2026-11-25), S3 (`tls.tls13server`, 2026-11-25), S4 (`tls.tlsserversocket`, 2026-11-25) and S5 (`tests/test_server_e2e.pas`, 2026-11-26) shipped; S6 (docs, task 26, 2026-12-01) closes the milestone (`docs/plan-server.md`) |
 
-Test suite: `make test` → **561 tests, 0 errors, 0 failures** (FPC
+Test suite: `make test` → **620 tests, 0 errors, 0 failures** (FPC
 3.2.2); `make check-no-openssl` → no OpenSSL unit references; `make leaktest`
 → `TCertVerifyTests`, `TPrivKeyTests`, `TTLS12ServerTests`,
-`TTLS13ServerTests`, `TTLSServerSocketTests` and `TServerE2ETests` green with
-`0 unfreed memory blocks` at exit. The five server suites total 143 tests
-(16 + 41 + 26 + 15 + 61). The end-to-end tests drive a real `openssl s_server`
+`TTLS13ServerTests`, `TTLSServerSocketTests`, `TServerE2ETests`,
+`THTTPCoreTests` and `THTTPServerTests` green with `0 unfreed memory blocks`
+at exit. The five server suites total 143 tests (16 + 41 + 26 + 15 + 61);
+the HTTP layer of task 27 adds 59 more (50 + 9). The end-to-end tests drive a real `openssl s_server`
 and are skipped when the `openssl` CLI is unavailable; the server interop
 rounds drive `openssl s_client` against the library server — `bin/https_server`
 and the loopback listener of `tests/test_server_e2e.pas` — and skip the same
@@ -891,6 +892,102 @@ one test suite:
   serves one connection at a time in a single-threaded loop. Unsupported suites,
   groups, schemes and versions raise a typed error and a fatal alert — never a
   silent misbehaviour.
+
+## HTTP server layer (task 27, stage S7)
+
+`tls.httpcore` and `tls.httpserver` (layer 4, 2026-12-11) put HTTP/1.1 on top
+of the TLS server stack shipped in tasks 24–25: a transport-independent
+request/response core plus the HTTPS integration that wires it to
+`tls.tlsserversocket`. The scope is the deliberately minimal one documented
+in `docs/plan-server.md` (S7 narrowing): `Content-Length`-framed requests
+only, library-built responses, keep-alive — everything else is refused
+loudly, never silently.
+
+- **`tls.httpcore` never touches a socket or a file.** I/O goes through the
+  abstract `IHTTPByteTransport` (`Read`/`Write`, semantics per
+  `ITLSTransport` in `tls.tls12`), so the parser is testable over paired
+  memory streams; `THTTPStreamTransport` adapts a `TStream` for tests. The
+  unit uses only `Classes` and `SysUtils`. It parses the request line and
+  the header block up to CRLFCRLF (`ParseRequestLine`/`ParseHeaderBlock`;
+  case-insensitive header-name lookup, OWS trimmed, obs-fold refused), reads
+  the body by `Content-Length` (`ParseRequest`/`ProcessRequest`; a clean EOF
+  before the first byte on a keep-alive connection is a normal close, not an
+  error) and serializes responses with guaranteed framing (`Content-Length`
+  for a body, `Connection: close` for a bodyless one without
+  `Content-Length`). Every limit is explicit and enforced before use —
+  `HTTPMaxHeaderCount` (100), `HTTPMaxLineBytes`/`HTTPMaxHeaderValueBytes`/
+  `HTTPMaxURIBytes` (8192), `HTTPMaxHeaderBlockBytes` (64 KiB) and
+  `HTTPMaxBodyBytes` (16 MiB) — and every failure raises the typed
+  `EHTTPError` (16 `THTTPErrorKind` codes); the output record is left
+  cleared on error, never partially filled. The policy refusals happen
+  before any body byte is read: a `Transfer-Encoding` other than the no-op
+  `identity` raises `ecUnsupportedTransferEncoding`, an `Upgrade` header
+  `ecUpgradeUnsupported`, a `multipart/` `Content-Type` `ecMultipartBody`,
+  and `CONNECT` `ecUnsupportedMethod`; pipelining is caught by
+  `CheckNotPipelined` from the server-side transport's read-ahead count.
+  Keep-alive is a protocol fact decided by `DecideKeepAlive` (HTTP/1.1
+  defaults to it, HTTP/1.0 needs an explicit header), not by the handler.
+- **`tls.httpserver` is the only place on the HTTP side that touches a
+  socket.** `THTTPServerConfig` binds a `TTTLSServerConfig` (chain, borrowed
+  key, SNI host, advertised-only ALPN — unchanged rules from task 24) with
+  `BindHost`/`Port` and a per-connection `TimeoutMs`;
+  `HTTPServerConfigValidate` validates the TLS half through
+  `ServerConfigValidate` (its `ETLSServerSocketError` passes through) and
+  the HTTP half with the new `EHTTPServerError`. The handler is the
+  interface `IHTTPHandler` (preferred; a raising `EHTTPError` is answered
+  with the matching error response), with `THTTPHandlerFunc` + `HTTPHandler`
+  as a procedural convenience (plain procedure — FPC 3.2.2 has no anonymous
+  methods). `ServeHTTPConnection` serves one accepted connection end to end
+  (`THTTPSessionTransport` adapts a completed `TTLSServerSession` to
+  `IHTTPByteTransport`, so the whole core runs on the encrypted channel):
+  handshake, the parse → handle → respond loop for as long as the request
+  wants keep-alive, a refused request answered with 4xx/5xx and
+  `Connection: close`, and the session freed in a `finally` so no socket,
+  key clone or ephemeral pair outlives the connection. `THTTPConnectionThread`
+  serves one connection per thread and `THTTPServer` runs the
+  thread-per-connection accept loop with an idempotent `Stop` that joins
+  every worker before returning.
+- **The example was migrated.** `examples/https_server.pas` no longer runs
+  its own accept loop or reads requests by hand: it builds a
+  `THTTPServer` around a demo `IHTTPHandler` (GET answers with a status
+  body, anything else with 405) and serves real HTTPS traffic through the
+  new layer; a smoke run against `openssl s_client` answered 200 on GET and
+  a closed-with-error response on the refused forms.
+- **Tests.** `tests/test_httpcore.pas` (`THTTPCoreTests`, 50 cases) runs the
+  whole core in memory over `TStringStream` + `THTTPStreamTransport`: parse
+  correctness, every limit at its boundary, the chunked/Upgrade/multipart/
+  pipelining/CONNECT refusals, keep-alive and close decisions and response
+  round-trips. `tests/test_httpserver.pas` (`THTTPServerTests`, 9 cases)
+  drives a live loopback server (throwaway certificate from
+  `tests/e2e_support.pas`, the library's own TLS client) through GET, POST,
+  keep-alive reuse, refused requests and the threaded server's start/stop.
+  Both suites are registered in `tests/testrunner.lpr` and added to the
+  `make leaktest` list.
+- **The leak check paid for itself.** The first heaptraced run of the new
+  code reported unfreed blocks: `ParseRequest` cleaned its managed output
+  record with `FillChar`, which skips the finalizers of the managed strings
+  and byte arrays, so every parse error path leaked. All cleanup paths now
+  finalize properly, and `THTTPCoreTests`/`THTTPServerTests` pass under
+  `make leaktest` with `0 unfreed memory blocks`.
+
+Not supported, by design (spec 27 / S7 narrowing, each refused loudly):
+chunked transfer-encoding, multipart bodies, request pipelining, CONNECT and
+upgrade (including WebSocket) — all raise a typed `EHTTPError` (answered with
+4xx/5xx and `Connection: close` on a live connection). There is also no
+gzip/deflate, no cookie parsing and no URL decoding: the request target is
+kept verbatim.
+
+State of the acceptance checks (Windows x86_64, FPC 3.2.2):
+
+- `make test` → **620 tests, 0 errors, 0 failures** (the suite grew by the 50
+  `THTTPCoreTests` and 9 `THTTPServerTests`).
+- `make leaktest` now runs eight suites, the two new ones included, all with
+  0 failures and `0 unfreed memory blocks`.
+- `make check-no-openssl` → no OpenSSL unit reference in the new units; the
+  HTTP layer needs nothing but the RTL and `tls.tlsserversocket`.
+- The `openssl s_client` interop round against the migrated example passes
+  where the CLI is available and is skipped with an explicit message where it
+  is not; none of these checks was deleted or weakened to get green.
 
 ## Verified vectors
 
