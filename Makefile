@@ -175,6 +175,11 @@ $(LEAKAPP): $(TESTUNITS) $(TESTS)/testrunner.lpr $(SOURCES) | check-roots-file
 # handshakes, bulk rounds, Shutdown and Close paths and a refused handshake, so
 # the whole cycle must leave the allocation count unchanged; the openssl CLI
 # rounds skip with an explicit message when the CLI is not installed.
+# THTTPCoreTests covers the transport-independent HTTP/1.1 core of task 27
+# (parsing, response building and the rejection paths) entirely in memory, and
+# THTTPServerTests the layer-4 HTTP server over a real loopback TLS connection:
+# every request/response round, the keep-alive cycle and the error paths must
+# leave the heap allocation-neutral.
 # A failing suite exits non-zero and stops the target.
 leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TCertVerifyTests --format=plain
@@ -183,6 +188,8 @@ leaktest: $(LEAKAPP)
 	$(LEAKAPP) --suite=TTLS13ServerTests --format=plain
 	$(LEAKAPP) --suite=TTLSServerSocketTests --format=plain
 	$(LEAKAPP) --suite=TServerE2ETests --format=plain
+	$(LEAKAPP) --suite=THTTPCoreTests --format=plain
+	$(LEAKAPP) --suite=THTTPServerTests --format=plain
 
 # Regenerate certificate and DER fixtures. Requires `openssl` and `python3`.
 # certgen is built first: gen_certs.sh calls it for the self-signed server

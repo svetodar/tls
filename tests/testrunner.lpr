@@ -37,7 +37,12 @@ uses
   test_tlsserversocket,
   {Task 25 (stage S5): the server driven over a loopback socket by `openssl
     s_client`, plus library-client/server rounds run in worker threads.}
-  test_server_e2e;
+  test_server_e2e,
+  {Task 27 (stage S7): the transport-independent HTTP/1.1 core (in-memory
+    tests) and the HTTP server layer driven over a real loopback socket by
+    the library's own TLS client, so this suite needs threads too.}
+  test_httpcore,
+  test_httpserver;
 var
   App: TTestRunner;
 
