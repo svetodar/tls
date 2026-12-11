@@ -1,12 +1,13 @@
 { SPDX-License-Identifier: Apache-2.0 }
 program https_server;
-{ Minimal OpenSSL-free HTTPS server (layer 4, task 24 —
-  docs/tasks/24-server-socket.md).
+{ Minimal OpenSSL-free HTTPS server (layer 4, tasks 24 and 27 —
+  docs/tasks/24-server-socket.md, docs/tasks/27-http-server.md).
 
-  Answers a fixed GET over TLS 1.2 and TLS 1.3 using the pure-Pascal TLS
-  stack, mirroring examples/https_client.pas:
-    TTLSTCPServerListener + TTLSServerSession (tls.tlsserversocket)
-      -> tls.tls13server, with tls.tls12server as the TLS 1.2 fallback.
+  Answers real HTTP/1.1 requests over TLS 1.2 and TLS 1.3 using the
+  pure-Pascal TLS stack, mirroring examples/https_client.pas:
+    THTTPServer + an IHTTPHandler (tls.httpserver)
+      -> TLS handshake and HTTP/1.1 framing handled by tls.httpserver,
+         tls.httpcore and tls.tlsserversocket.
   No FPC `openssl`/`opensslsockets` unit and no libssl/libcrypto is used.
 
   Usage:
@@ -24,22 +25,27 @@ program https_server;
     --host <name>     expected SNI host name (routing hint; '' serves any host)
     --alpn <id>       advertise an ALPN protocol id (repeatable; advertised
                       only, never enforced)
-    --tls13-only      refuse a ClientHello that does not offer TLS 1.3
-    --once            serve one connection and exit
+    --tls13-only      refused: the HTTP layer always allows the TLS 1.2
+                      fallback (THTTPServerConfig has no fallback switch)
+    --once            serve one request, then shut down
     --timeout <ms>    readiness bound for one connection, default 10000
 
-  A handshake failure is reported and the connection is closed; the listener
-  keeps serving. Threading is deliberately single-threaded — concurrency is a
-  host concern (docs/plan-server.md, stage S4). Key material is read through
-  tls.privkey and handed to the sessions as objects; this program never writes
-  a key back out and never logs it. }
+  The server is thread-per-connection (THTTPServer): the accept loop never
+  blocks on a slow client, a handshake failure only ends that connection
+  (the layer-3 alert has already gone out) and the listener keeps serving,
+  and a silent peer is reaped by --timeout. The handler below answers
+  GET/HEAD with a short status body and echoes a POST body back; anything
+  else gets 405. The path positional argument is echoed in the status body;
+  routing itself is a host concern (docs/plan-server.md, stage S7). Key
+  material is read through tls.privkey and handed to the server as objects;
+  this program never writes a key back out and never logs it. }
 
 {$mode objfpc}{$H+}
 
 uses
-  SysUtils, Classes, ssockets,
-  tls.asn1, tls.x509, tls.rsa, tls.ec, tls.privkey, tls.tls12,
-  tls.tlsserversocket;
+  SysUtils, Classes,
+  tls.asn1, tls.x509, tls.ec, tls.tls12, tls.privkey,
+  tls.tlsserversocket, tls.httpcore, tls.httpserver;
 
 const
   PEMCertHeader = '-----BEGIN CERTIFICATE-----';
@@ -49,10 +55,6 @@ const
   { Files the server is configured from are small; anything bigger is a
     mistake (or an attack on the demo), so it is refused rather than read. }
   ServerFileMaxBytes = 1024 * 1024;
-
-  { A GET request of the fixed demo endpoint fits in one record; more is
-    refused rather than buffered. }
-  RequestMaxBytes = 16384;
 
 var
   CertFile: string = '';
@@ -65,7 +67,11 @@ var
   TLS13Only: Boolean = False;
   ServeOnce: Boolean = False;
   TimeoutMs: LongInt = TLSServerSocketDefaultTimeoutMs;
-  Config: TTTLSServerConfig;
+  { Set by the handler when it has seen the first request; polled by the
+    main thread in --once mode. A plain flag is enough: the main thread only
+    reads it to decide when to call THTTPServer.Stop, which joins the worker
+    threads itself. }
+  FirstRequestDone: Boolean = False;
 
 procedure Usage;
 begin
@@ -132,6 +138,13 @@ begin
   end;
   if (CertFile = '') or (KeyFile = '') then
     Usage;
+  { THTTPServerConfig has no TLS-version switch: every session of the HTTP
+    layer falls back to TLS 1.2 when the peer offers it. Refuse the flag
+    loudly rather than advertise a restriction that is not enforced. }
+  if TLS13Only then
+    raise EHTTPServerError.Create(
+      '--tls13-only is not supported by the HTTP server layer: the TLS 1.2 '
+      + 'fallback is always allowed');
 end;
 
 { --- Configuration files --------------------------------------------------- }
@@ -141,12 +154,17 @@ begin
   SetString(Result, PAnsiChar(@ABytes[0]), Length(ABytes));
 end;
 
-function TextToBytes(const AText: RawByteString): TBytes;
+function TextToBytes(const AText: string): TBytes;
+var
+  Len: Integer;
 begin
   Result := nil;
-  SetLength(Result, Length(AText));
-  if Length(AText) > 0 then
-    Move(AText[1], Result[0], Length(AText));
+  Len := Length(AText);
+  if Len > 0 then
+  begin
+    SetLength(Result, Len);
+    Move(AText[1], Result[0], Len);
+  end;
 end;
 
 { Reads a whole file into memory, refusing an oversized one. }
@@ -383,152 +401,102 @@ begin
   ApplyKeyBlob(Blob, AConfig, APath);
 end;
 
-{ --- Serving --------------------------------------------------------------- }
+{ --- The demo handler ------------------------------------------------------ }
 
-function VersionName(AVersion: TTLSServerNegotiatedVersion): string;
-begin
-  case AVersion of
-    snvTLS13: Result := 'TLS 1.3';
-    snvTLS12: Result := 'TLS 1.2';
-  else
-    Result := 'no handshake';
-  end;
-end;
-
-{ The fixed answer of this demo endpoint: GET and HEAD get 200 (HEAD sends
-  headers only), any other method gets 405. The body names the negotiated
-  protocol so `openssl s_client -tls1_2` and `-tls1_3` show the difference. }
-function BuildResponse(const ARequest: RawByteString;
-  ASession: TTLSServerSession): RawByteString;
+{ The demo answer of this endpoint: GET gets 200 with a short status body,
+  HEAD gets the same headers without a body, POST echoes the request body
+  back, and any other method gets 405. The status body names the method, the
+  target and the configured path; tls.httpcore has already enforced every
+  protocol limit, so the handler only fills in a response. }
+procedure DemoHandler(const ARequest: THTTPServerRequest;
+  out AResponse: THTTPServerResponse);
 var
-  Method, Target: RawByteString;
-  Space: LongInt;
-  Body, Headers: RawByteString;
+  Body: string;
 begin
-  Method := '';
-  Target := '';
-  Space := Pos(' ', ARequest);
-  if Space > 0 then
+  FirstRequestDone := True;
+  WriteLn(ErrOutput, 'request: ', ARequest.Method, ' ', ARequest.Target);
+  AResponse := Default(THTTPServerResponse);
+
+  if (ARequest.Method = 'GET') or (ARequest.Method = 'HEAD') then
   begin
-    Method := Copy(ARequest, 1, Space - 1);
-    Target := Copy(ARequest, Space + 1, Length(ARequest));
-  end;
-
-  if (Method = 'GET') or (Method = 'HEAD') then
-    Headers := 'HTTP/1.0 200 OK'#13#10
-  else
-    Headers := 'HTTP/1.0 405 Method Not Allowed'#13#10
-      + 'Allow: GET, HEAD'#13#10;
-
-  Body := 'tls https_server demo'#13#10
-    + 'method: ' + Method + #13#10
-    + 'target: ' + Target + #13#10
-    + 'path: ' + Path + #13#10
-    + 'protocol: ' + VersionName(ASession.NegotiatedVersion) + #13#10
-    + 'cipher: ' + TLSCipherSuiteName(ASession.CipherSuite) + #13#10
-    + 'fallback: ' + BoolToStr(ASession.FallbackUsed, True) + #13#10;
-
-  Result := Headers
-    + 'Content-Type: text/plain; charset=utf-8'#13#10
-    + 'Content-Length: ' + IntToStr(Length(Body)) + #13#10
-    + 'Connection: close'#13#10
-    + #13#10;
-  if Method <> 'HEAD' then
-    Result := Result + Body;
-end;
-
-{ One accepted connection: handshake, fixed GET answer, close_notify. The
-  session owns the stream from the moment Accept is called and closes it on
-  every failure path, so nothing is left half-open here. A failed handshake
-  keeps the alert the layer-3 server wrote as the peer's only signal. }
-procedure ServeConnection(AListener: TTLSTCPServerListener);
-var
-  Stream: TSocketStream;
-  Session: TTLSServerSession;
-  Buf: array[0..4095] of Byte;
-  Chunk: TBytes;
-  Request: RawByteString;
-  N: LongInt;
-begin
-  Stream := AListener.AcceptConnection;
-  if Stream = nil then
-  begin
-    WriteLn(ErrOutput, 'connection refused before the handshake');
-    Exit;
-  end;
-
-  Session := nil;
-  try
-    Session := TTLSServerSession.Create(Config, TimeoutMs);
-    Session.SupportsTLS12 := not TLS13Only;
-    Session.Accept(Stream);   { takes ownership of Stream }
-    WriteLn(ErrOutput, 'TLS established (',
-      VersionName(Session.NegotiatedVersion), ', ',
-      TLSCipherSuiteName(Session.CipherSuite), ')');
-
-    { Read until the request headers end or the peer stops talking: Recv
-      returns 0 on close_notify, EOF or an expired readiness wait. }
-    Request := '';
-    repeat
-      N := Session.Recv(Buf[0], SizeOf(Buf));
-      if N <= 0 then
-        Break;
-      SetLength(Chunk, N);
-      Move(Buf[0], Chunk[0], N);
-      Request := Request + BytesToText(Chunk);
-      if (Length(Request) >= RequestMaxBytes)
-        or (Pos(#13#10#13#10, Request) > 0) then
-        Break;
-    until False;
-
-    Session.Send(TextToBytes(BuildResponse(Request, Session)));
-    Session.Shutdown;
-    WriteLn(ErrOutput, 'answered and closed');
-  except
-    on E: Exception do
+    AResponse.StatusCode := 200;
+    AResponse.ReasonPhrase := 'OK';
+    AResponse.Headers.SetOne('Content-Type', 'text/plain; charset=utf-8');
+    if ARequest.Method = 'GET' then
     begin
-      WriteLn(ErrOutput, 'connection failed: ', E.Message);
-      if Session <> nil then
-        Session.Close;   { idempotent; a failed Accept already released it }
-      if ServeOnce then
-        raise;
+      Body := 'tls https_server demo (task 27)' + #13#10
+        + 'method: ' + ARequest.Method + #13#10
+        + 'target: ' + ARequest.Target + #13#10
+        + 'path: ' + Path + #13#10
+        + 'version: ' + ARequest.Version + #13#10;
+      AResponse.Body := TextToBytes(Body);
     end;
-  end;
-  if Session <> nil then
-    Session.Free
+  end
+  else if ARequest.Method = 'POST' then
+  begin
+    AResponse.StatusCode := 200;
+    AResponse.ReasonPhrase := 'OK';
+    AResponse.Headers.SetOne('Content-Type', 'application/octet-stream');
+    AResponse.Body := ARequest.Body;   { echo the request body back }
+  end
   else
-    Stream.Free;   { the session was never built, so the stream stays ours }
+  begin
+    AResponse.StatusCode := 405;
+    AResponse.ReasonPhrase := 'Method Not Allowed';
+    AResponse.Headers.SetOne('Allow', 'GET, HEAD, POST');
+  end;
 end;
+
+{ --- Serving --------------------------------------------------------------- }
 
 procedure Run;
 var
-  Listener: TTLSTCPServerListener;
+  HttpConfig: THTTPServerConfig;
+  Server: THTTPServer;
 begin
-  Config.Certificates := LoadCertificateChain(CertFile);
-  LoadServerKey(KeyFile, Config);
-  Config.Host := SNIHost;
-  Config.ALPN := ALPN;
-  ServerConfigValidate(Config);
+  HTTPServerConfigClear(HttpConfig);
+  HttpConfig.TLS.Certificates := LoadCertificateChain(CertFile);
+  LoadServerKey(KeyFile, HttpConfig.TLS);
+  HttpConfig.TLS.Host := SNIHost;
+  HttpConfig.TLS.ALPN := ALPN;
+  HttpConfig.BindHost := BindHost;
+  HttpConfig.Port := Port;
+  HttpConfig.TimeoutMs := TimeoutMs;
+  { Validates both halves (TLS through ServerConfigValidate, HTTP here)
+    before any socket is opened. }
+  HTTPServerConfigValidate(HttpConfig);
 
-  Listener := TTLSTCPServerListener.Create(BindHost, Port);
+  Server := THTTPServer.Create(HttpConfig, HTTPHandler(@DemoHandler));
   try
-    Listener.Open;
+    Server.Start;
     WriteLn(ErrOutput, 'listening on ', BindHost, ':', Port, ' with ',
       CertFile, ' and ', KeyFile, ' (key algorithm ',
-      ServerConfigKeyAlgorithm(Config), ', TLS 1.2 fallback=',
-      BoolToStr(not TLS13Only, True), ')');
-    repeat
-      ServeConnection(Listener);
-    until ServeOnce;
+      ServerConfigKeyAlgorithm(HttpConfig.TLS),
+      ', TLS 1.2 fallback=True)');
+    if ServeOnce then
+    begin
+      { One request, then shutdown: the handler sets the flag when it sees
+        the request; Stop joins every worker, bounded by the connection
+        TimeoutMs, so nothing outlives the process. }
+      while Server.Listening and not FirstRequestDone do
+        Sleep(20);
+      Server.Stop;
+    end
+    else
+      { Serve until the process ends (Ctrl+C behaves as before: the default
+        handler terminates the program). }
+      repeat
+        Sleep(500);
+      until False;
   finally
-    Listener.Close;
-    Listener.Free;
+    Server.Stop;   { idempotent; safe on a server that never started }
+    Server.Free;
     { The configuration borrows the key objects; this program owns them. }
-    if Config.RSAKey <> nil then
-      Config.RSAKey.Free;
-    if Config.ECKey <> nil then
-      Config.ECKey.Free;
-    ServerConfigClear(Config);
+    if HttpConfig.TLS.RSAKey <> nil then
+      HttpConfig.TLS.RSAKey.Free;
+    if HttpConfig.TLS.ECKey <> nil then
+      HttpConfig.TLS.ECKey.Free;
+    HTTPServerConfigClear(HttpConfig);
     ALPN := nil;
   end;
 end;
