@@ -100,11 +100,87 @@ subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid,issuer
 EXT
 
+# Expired RSA leaf signed with the validity window OpenSSL's x509 app cannot
+# express on its own (-not_before/-not_after arrived after 1.1.1). The
+# fallback signs the very same certificate with Python's cryptography:
+# subject from the CSR, issuer from the CA, the extensions of expired_rsa.ext
+# and the CA serial file advanced exactly as openssl -CAserial does. Only the
+# validity window differs from what openssl would print; every consumer of
+# this fixture reads notBefore/notAfter and the chain, nothing else.
+sign_expired_with_python() {
+  local py=""
+  local c
+  # Verify the interpreter really imports cryptography: on Windows the
+  # python3/python names may only be the Microsoft Store stubs, which exit
+  # with an error instead of running code.
+  for c in python3 python py; do
+    if command -v "$c" > /dev/null 2>&1 \
+      && "$c" -c "import cryptography" > /dev/null 2>&1; then
+      py="$c"; break
+    fi
+  done
+  [ -n "$py" ] || fail_with \
+    "openssl x509 lacks -not_before and no python with cryptography was found"
+  # `py` is the Windows launcher and needs its -3 selector.
+  if [ "$py" = "py" ]; then
+    set -- py -3
+  else
+    set -- "$py"
+  fi
+  "$@" - ca_rsa.crt ca_rsa.key ca_rsa.srl expired_rsa.csr expired_rsa.crt << 'PYEOF'
+import sys, datetime
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.x509 import extensions as ext
+
+ca_cert_path, ca_key_path, srl_path, csr_path, out_path = sys.argv[1:6]
+
+with open(ca_cert_path, 'rb') as f:
+    ca = x509.load_pem_x509_certificate(f.read())
+with open(ca_key_path, 'rb') as f:
+    ca_key = serialization.load_pem_private_key(f.read(), None)
+with open(csr_path, 'rb') as f:
+    csr = x509.load_pem_x509_csr(f.read())
+
+with open(srl_path) as f:
+    serial = int(f.read().strip(), 16) + 1
+with open(srl_path, 'w') as f:
+    f.write('%04X\n' % serial)
+
+cert = (x509.CertificateBuilder()
+    .subject_name(csr.subject)
+    .issuer_name(ca.subject)
+    .public_key(csr.public_key())
+    .serial_number(serial)
+    .not_valid_before(datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc))
+    .not_valid_after(datetime.datetime(2025, 6, 1, tzinfo=datetime.timezone.utc))
+    .add_extension(ext.BasicConstraints(False, None), critical=True)
+    .add_extension(
+        ext.KeyUsage(digital_signature=True, key_encipherment=True,
+                     content_commitment=False, data_encipherment=False,
+                     key_agreement=False, key_cert_sign=False,
+                     crl_sign=False, encipher_only=False,
+                     decipher_only=False), critical=True)
+    .add_extension(
+        ext.ExtendedKeyUsage([ext.ObjectIdentifier('1.3.6.1.5.5.7.3.1')]),
+        critical=False)
+    .add_extension(
+        ext.SubjectAlternativeName([x509.DNSName('localhost'),
+                                    x509.DNSName('example.com')]),
+        critical=False)
+    .sign(ca_key, hashes.SHA256()))
+
+with open(out_path, 'wb') as f:
+    f.write(cert.public_bytes(serialization.Encoding.PEM))
+PYEOF
+}
+
 openssl x509 -req -in expired_rsa.csr -CA ca_rsa.crt -CAkey ca_rsa.key \
   -CAserial ca_rsa.srl -sha256 \
   -not_before 20250101000000Z -not_after 20250601000000Z \
   -extfile expired_rsa.ext \
-  -out expired_rsa.crt 2>/dev/null
+  -out expired_rsa.crt 2>/dev/null \
+  || sign_expired_with_python
 
 # ============================================================
 # ECDSA CA (self-signed, P-256)
@@ -154,15 +230,28 @@ openssl x509 -req -in leaf_ec.csr -CA ca_ec.crt -CAkey ca_ec.key \
 # ============================================================
 
 # --- RSA 2048: PKCS#8 PEM is the generated form, the rest are re-encodings ---
-openssl genrsa -out srv_rsa_pkcs8.key 2048 2>/dev/null
-openssl rsa -in srv_rsa_pkcs8.key -traditional -out srv_rsa_pkcs1.key 2>/dev/null
-openssl rsa -in srv_rsa_pkcs8.key -traditional -outform DER -out srv_rsa_pkcs1_der.key 2>/dev/null
+# -traditional is the OpenSSL 3.x spelling; 1.1.1's `openssl rsa` already
+# writes the PKCS#1 form by default, so the flag is only needed on 3.x.
+# 1.1.1's `genrsa` writes the PKCS#1 form too, so on 1.1.1 the generated key
+# becomes the PKCS#1 fixture and is wrapped into PKCS#8 for srv_rsa_pkcs8.key.
+openssl genrsa -out srv_rsa_genrsa.key 2048 2>/dev/null
+if openssl version | grep -q "^OpenSSL 1"; then
+  RSA_TRADITIONAL=""
+  cp srv_rsa_genrsa.key srv_rsa_pkcs1.key
+  openssl pkcs8 -topk8 -nocrypt -in srv_rsa_pkcs1.key \
+    -out srv_rsa_pkcs8.key 2>/dev/null
+else
+  RSA_TRADITIONAL="-traditional"
+  cp srv_rsa_genrsa.key srv_rsa_pkcs8.key
+fi
+rm -f srv_rsa_genrsa.key
+openssl rsa $RSA_TRADITIONAL -in srv_rsa_pkcs8.key -out srv_rsa_pkcs1.key 2>/dev/null
+openssl rsa $RSA_TRADITIONAL -in srv_rsa_pkcs8.key -outform DER -out srv_rsa_pkcs1_der.key 2>/dev/null
 openssl pkcs8 -topk8 -nocrypt -in srv_rsa_pkcs1.key -outform DER -out srv_rsa_pkcs8_der.key 2>/dev/null
 
 # Encrypted PKCS#8 (PBES2): tls.privkey must reject it, never decrypt it.
 openssl pkcs8 -topk8 -in srv_rsa_pkcs8.key -passout pass:testpass \
   -out srv_rsa_enc_pkcs8.key 2>/dev/null
-
 # --- EC P-256: SEC1 PEM is the generated form, PKCS#8 is a re-encoding ---
 openssl ecparam -name prime256v1 -genkey -noout -out srv_ec_p256_sec1.key 2>/dev/null
 openssl ec -in srv_ec_p256_sec1.key -outform DER -out srv_ec_p256_sec1_der.key 2>/dev/null
@@ -183,9 +272,14 @@ for f in srv_rsa_pkcs1.key srv_rsa_pkcs8.key srv_ec_p256_sec1.key \
 done
 
 # --- Cross-check: every encoding of one key publishes the same parameters ---
+# The *_der.key files are DER: 1.1.1's rsa app does not auto-detect DER, so
+# the input format is stated explicitly (3.x accepts -inform DER as well).
 rsa_modulus=$(openssl rsa -in srv_rsa_pkcs1.key -modulus -noout)
 for f in srv_rsa_pkcs8.key srv_rsa_pkcs1_der.key srv_rsa_pkcs8_der.key; do
-  m=$(openssl rsa -in "$f" -modulus -noout)
+  case "$f" in
+    *_der.key) m=$(openssl rsa -inform DER -in "$f" -modulus -noout) ;;
+    *) m=$(openssl rsa -in "$f" -modulus -noout) ;;
+  esac
   if [ "$m" != "$rsa_modulus" ]; then
     echo "ERROR: $f modulus differs from srv_rsa_pkcs1.key" >&2
     exit 1
@@ -195,7 +289,14 @@ for curve in p256 p384; do
   pub=$(openssl ec -in "srv_ec_${curve}_sec1.key" -pubout 2>/dev/null)
   for f in "srv_ec_${curve}_pkcs8.key" "srv_ec_${curve}_sec1_der.key" \
            "srv_ec_${curve}_pkcs8_der.key"; do
-    p=$(openssl ec -in "$f" -pubout 2>/dev/null)
+    case "$f" in
+      *_pkcs8_der.key)
+        # 1.1.1's ec app cannot read a PKCS#8 DER even with -inform; the pkey
+        # app reads both DER forms. 3.x's ec app handles it too.
+        p=$(openssl pkey -inform DER -in "$f" -pubout 2>/dev/null) ;;
+      *_der.key) p=$(openssl ec -inform DER -in "$f" -pubout 2>/dev/null) ;;
+      *) p=$(openssl ec -in "$f" -pubout 2>/dev/null) ;;
+    esac
     if [ "$p" != "$pub" ]; then
       echo "ERROR: $f public point differs from srv_ec_${curve}_sec1.key" >&2
       exit 1
@@ -359,7 +460,23 @@ fi
 # ============================================================
 # Hand-crafted DER test vectors (for ASN.1 parser tests)
 # ============================================================
-python3 - << 'PYEOF'
+# The vectors need a python interpreter; on Windows python3 may only be the
+# Microsoft Store stub that exits without running code, so fall back the same
+# way sign_expired_with_python does (py launcher with its -3 selector).
+PYCMD=""
+for c in python3 python py; do
+  if command -v "$c" > /dev/null 2>&1 \
+    && "$c" -c "" > /dev/null 2>&1; then
+    PYCMD="$c"; break
+  fi
+done
+[ -n "$PYCMD" ] || fail_with "no working python interpreter for the DER vectors"
+if [ "$PYCMD" = "py" ]; then
+  set -- py -3
+else
+  set -- "$PYCMD"
+fi
+"$@" - << 'PYEOF'
 import sys
 
 def w(name, data):
