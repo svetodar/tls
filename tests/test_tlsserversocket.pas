@@ -65,6 +65,11 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry, ssockets,
+{$ifdef windows}
+  { The select wait mirrors the raw winsock select/FD_* set used by
+    tls.tlsserversocket; name the unit explicitly on Windows. }
+  winsock2,
+{$endif}
   tls.ec, tls.privkey, tls.rsa, tls.tls12, tls.tlsserversocket;
 
 type
@@ -241,8 +246,14 @@ const
 
   { Readiness bound of one session. Generous enough that a handshake on a slow
     machine is never reported as a timeout, finite so a client that stops
-    cannot hang the worker thread past the end of the test. }
-  SessionTimeoutMs = 10000;
+    cannot hang the worker thread past the end of the test. 60 s rather than
+    10 s: under the -gh heaptrc build of `make leaktest` every allocation is
+    traced and the pure-Pascal TLS 1.3 handshake work (certificate verify,
+    key schedule) can outlast 10 s, which made the server close the
+    connection mid-handshake and every TLS 1.3 loopback test fail with a
+    transport write error even though the handshake logic is sound. The
+    bound only has to stay finite; no test depends on it firing. }
+  SessionTimeoutMs = 60000;
 
   { Total budget for the TCP connect. The per-attempt bound e2e_support uses
     must stay at or above 1000 ms, because FPC 3.2.2 truncates a connect
@@ -584,6 +595,12 @@ function ConnectOverLoopback(APort: Word; out ASocket: TInetSocket;
 var
   LastErr: string;
 begin
+  { ConnectLocal already connects: TInetSocket.Create(host, port, timeout)
+    calls Connect itself with the bounded per-attempt timeout e2e_support
+    sets (fcl-net ssockets.pp). Calling Connect again on the connected
+    socket fails at once on Windows (connect() on a connected stream
+    socket), which is what used to make every test here report
+    "Connect to 127.0.0.1:<port> failed". }
   Result := False;
   ASocket := nil;
   AError := '';
@@ -593,24 +610,13 @@ begin
     AError := 'loopback connect failed: ' + LastErr;
     Exit;
   end;
-  try
-    { ConnectLocal creates the socket but does not connect it; Connect uses
-      the bounded per-attempt timeout e2e_support sets. }
-    ASocket.Connect;
-    Result := True;
-  except
-    on E: Exception do
-    begin
-      AError := E.ClassName + ': ' + E.Message;
-      FreeAndNil(ASocket);
-    end;
-  end;
+  Result := True;
 end;
 
 { Whether the peer's end of ASocket is gone within ATimeoutMs: select reports it
   readable and recv then says the connection ended. A session released after a
   refused handshake frees the accepted socket (TTLSServerSession.ReleaseSession),
-  so a refused round must end that way; data still pending, or a socket that
+  so a refused round must end that way; data still pending, or the socket
   stays unreadable past the wait, means the connection was left open. Two
   endings prove the peer closed: recv returning 0 (EOF, a clean FIN) and recv
   failing with a reset or a broken pipe — the kernel sends RST instead of FIN
@@ -650,7 +656,8 @@ begin
   FD_SET(FD, ReadySet);
   SetPtr := @ReadySet;
   Ret := select(FD + 1, SetPtr, nil, nil, @TV);
-  if (Ret <= 0) or (FD_ISSET(FD, ReadySet) = 0) then
+  { winsock2's FD_ISSET returns Boolean, baseunix's fpFD_ISSET an Integer. }
+  if (Ret <= 0) or (not FD_ISSET(FD, ReadySet)) then
     Exit;
 {$endif}
   { Readable with nothing to read is EOF: the peer sent a FIN. Readable with a

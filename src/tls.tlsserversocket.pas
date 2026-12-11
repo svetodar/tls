@@ -46,6 +46,11 @@ interface
 
 uses
   Classes, SysUtils, Sockets, ssockets,
+{$ifdef windows}
+  { The select wait below uses the raw winsock select/FD_* set on Windows;
+    the Sockets unit does not re-export them, so name the unit explicitly. }
+  winsock2,
+{$endif}
   tls.rsa, tls.ec, tls.x509, tls.privkey, tls.tls12,
   tls.tls12server, tls.tls13server;
 

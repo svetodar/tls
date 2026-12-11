@@ -301,6 +301,10 @@ const
     reads it, and a blocked write cannot be cut short by the timeout, so the
     pipe is sized to hold a whole request. }
   ClientStdinPipeSize = 65536;
+  { Grace period between the last stdin chunk and closing stdin, so a response
+    the peer sends after reading the request has time to arrive and be printed
+    before the -no_ign_eof EOF ends the session. }
+  StdinGraceMs = 750;
   { PEM block openssl prints for a public key (`openssl x509 -pubkey`): a DER
     SubjectPublicKeyInfo wrapped in base64, which is what `openssl dgst
     -verify` and `openssl pkey -pubin` take. }
@@ -567,7 +571,7 @@ function RunOpenSSLClient(APort: Word; const AExtraArgs: array of string;
 var
   P: TProcess;
   i, n, Count, Written: LongInt;
-  Deadline: QWord;
+  Deadline, GraceDeadline: QWord;
   Buf: array[0..ReadChunkSize - 1] of Byte;
 
   { Appends whatever openssl has written so far. Called before and after every
@@ -636,11 +640,20 @@ begin
       Written := WriteStdin(P, AStdin, i, Count);
       if Written <= 0 then
         Break;
-        Break;
       Inc(i, Written);
       Drain;
       if not P.Running then
         Break;
+    end;
+    { Grace before closing stdin: under -no_ign_eof the EOF ends the session
+      at once, so a response still in flight when stdin closes is dropped and
+      the test reads an output without the peer's answer. Drain for a moment
+      first — the bound keeps a silent peer from stretching every round. }
+    GraceDeadline := GetTickCount64 + StdinGraceMs;
+    while P.Running and (GetTickCount64 < GraceDeadline) do
+    begin
+      Drain;
+      Sleep(10);
     end;
     { Closing stdin is what makes s_client end the session and exit. }
     P.CloseInput;
