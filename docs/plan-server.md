@@ -245,6 +245,28 @@ out of scope; unsupported requests must fail loudly, never silently.
   `docs/plan.md` and `AGENTS.md` describe the server as shipped, and the task
   specs 21–26 are marked done.
 
+### S7 — HTTP layer (layer 4) — task 27
+
+- New units `tls.httpcore` (transport-agnostic HTTP/1.1 request parsing and
+  response building over `ITLSTransport`-style read/write, so it is testable
+  in memory) and `tls.httpserver` (listener + per-connection handler on top
+  of `tls.tlsserversocket`).
+- Request parsing: request line, headers, body strictly by `Content-Length`.
+  Explicit scope narrowing: **chunked transfer-encoding, multipart bodies,
+  pipelining, CONNECT and upgrade (including WebSocket) are not supported** —
+  such requests are rejected loudly with `501 Not Implemented` / a typed
+  error, never parsed or half-handled. Only `Content-Length` bodies are
+  accepted.
+- Response building: status line, headers, body, keep-alive vs `Connection:
+  close`, with the library enforcing size limits on the request line, headers
+  and body.
+- `examples/https_server.pas` is migrated from its hand-rolled request
+  sniffing to `tls.httpserver`; a fixed-GET example keeps working against
+  `openssl s_client`.
+- **Done when**: `make test` green, the example serves a real
+  `openssl s_client` GET, and the refused cases (chunked, CONNECT, upgrade,
+  pipelining) produce clear errors.
+
 ## Task mapping
 
 | # | File | Stage | Depends on |
@@ -255,9 +277,21 @@ out of scope; unsupported requests must fail loudly, never silently.
 | 24 | `24-server-socket.md` | S4 | 14, 22, 23 |
 | 25 | `25-server-e2e.md` | S5 | 24 |
 | 26 | `26-server-docs.md` | S6 | 21–25 |
+| 27 | `27-http-server.md` | S7 | 24, 25 |
 
 Task numbers continue the client sequence: 01–20 are taken (20 is the Russian
-Trusted Root CA anchor), so the server stages are 21–26.
+Trusted Root CA anchor), so the server stages are 21–26, and 27 is the
+first task beyond the S0–S6 milestone (the S7 HTTP layer).
+
+## Scope narrowing (S7 / task 27)
+
+The HTTP layer is deliberately minimal. Supported: HTTP/1.1 requests with a
+`Content-Length` body only, a small set of methods, and library-built
+responses with keep-alive. **Not supported (rejected loudly, never
+silently): chunked transfer-encoding, multipart bodies, request
+pipelining, CONNECT, and upgrade (including WebSocket).** Only
+`Content-Length`-framed messages are parsed; anything else fails with a
+typed error or `501`.
 
 ## Out of scope (for this milestone)
 
