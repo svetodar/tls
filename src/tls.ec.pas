@@ -415,6 +415,7 @@ function PadToLen(const B: TBytes; Len: LongInt): TBytes;
 var
   i: LongInt;
 begin
+  Result := nil;
   SetLength(Result, Len);
   FillChar(Result[0], Len, 0);
   for i := 0 to Length(B) - 1 do
@@ -427,6 +428,7 @@ var
   Xb, Yb: TBytes;
   i: LongInt;
 begin
+  Result := nil;
   if P.Infinity then
   begin
     SetLength(Result, 1);
@@ -465,6 +467,8 @@ begin
   FS := FieldSizeBytes(Curve);
   if Length(Data) <> 1 + 2 * FS then
     raise EBNError.Create('DecodePoint: invalid data length');
+  Xb := nil;
+  Yb := nil;
   SetLength(Xb, FS);
   SetLength(Yb, FS);
   for i := 0 to FS - 1 do

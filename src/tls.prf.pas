@@ -20,7 +20,7 @@ unit tls.prf;
 interface
 
 uses
-  SysUtils, tls.sha2, tls.hmac;
+  SysUtils, tls.hmac;
 
 const
   { The master secret length in TLS 1.2 is always 48 bytes (RFC 5246, 8.1). }
@@ -98,6 +98,7 @@ function StrToBytes(const S: AnsiString): TBytes;
 var
   i: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(S));
   for i := 1 to Length(S) do
     Result[i - 1] := Ord(S[i]);
@@ -106,6 +107,7 @@ end;
 { Concatenation of two byte buffers. }
 function ConcatBuf(const A, B: TBytes): TBytes;
 begin
+  Result := nil;
   SetLength(Result, Length(A) + Length(B));
   if Length(A) > 0 then
     Move(A[0], Result[0], Length(A));
@@ -127,6 +129,8 @@ var
 begin
   if Count < 0 then
     raise Exception.Create('PHash: negative length');
+  Result := nil;
+  Part := nil;
   SetLength(Result, Count);
   if Count = 0 then
     Exit;
@@ -159,6 +163,7 @@ function TLS12PRF(AKind: THashKind; const Secret: TBytes;
 var
   SeedWithLabel: TBytes;
 begin
+  SeedWithLabel := nil;
   SetLength(SeedWithLabel, Length(ALabel) + Length(Seed));
   if Length(ALabel) > 0 then
     Move(ALabel[0], SeedWithLabel[0], Length(ALabel));
@@ -224,6 +229,7 @@ var
 
   function Take(N: Integer): TBytes;
   begin
+    Result := nil;
     SetLength(Result, N);
     if N > 0 then
     begin

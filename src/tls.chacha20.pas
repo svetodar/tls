@@ -52,10 +52,13 @@ begin
   Result := (x shl n) or (x shr (32 - n));
 end;
 
-function LoadLE32(const B: array of Byte; Off: Integer): LongWord; inline;
+{ Pointer parameter instead of an open array: FPC 3.2.2 refuses to inline
+  open-array parameters ("open array not yet supported inside inline"),
+  which disabled inlining for the whole function. }
+function LoadLE32(const P: PByte; Off: Integer): LongWord; inline;
 begin
-  Result := LongWord(B[Off]) or (LongWord(B[Off + 1]) shl 8) or
-            (LongWord(B[Off + 2]) shl 16) or (LongWord(B[Off + 3]) shl 24);
+  Result := LongWord(P[Off]) or (LongWord(P[Off + 1]) shl 8) or
+            (LongWord(P[Off + 2]) shl 16) or (LongWord(P[Off + 3]) shl 24);
 end;
 
 procedure StoreLE32(var B: TBytes; Off: Integer; V: LongWord); inline;
@@ -81,6 +84,7 @@ var
   Init, X: array[0..15] of LongWord;
   i, Round: Integer;
 begin
+  Result := nil;
   if Length(Key) <> 32 then
     raise EArgumentException.Create('ChaCha20: key is not 32 bytes');
   if Length(Nonce) <> 12 then
@@ -90,11 +94,12 @@ begin
   Init[1] := $3320646e;
   Init[2] := $79622d32;
   Init[3] := $6b206574;
+  { Key/Nonce lengths are validated above, so the pointers are in range. }
   for i := 0 to 7 do
-    Init[4 + i] := LoadLE32(Key, 4 * i);
+    Init[4 + i] := LoadLE32(@Key[0], 4 * i);
   Init[12] := Counter;
   for i := 0 to 2 do
-    Init[13 + i] := LoadLE32(Nonce, 4 * i);
+    Init[13 + i] := LoadLE32(@Nonce[0], 4 * i);
 
   X := Init;
   for Round := 0 to 9 do
@@ -121,6 +126,7 @@ var
   off, n, i: Integer;
   ctr: LongWord;
 begin
+  Result := nil;
   SetLength(Result, Length(Data));
   off := 0;
   ctr := Counter;
@@ -144,15 +150,16 @@ begin
   inherited Create;
   if Length(Key) <> 32 then
     raise EArgumentException.Create('Poly1305: key is not 32 bytes');
-  FR[0] := LoadLE32(Key, 0) and $3ffffff;
-  FR[1] := (LoadLE32(Key, 3) shr 2) and $3ffff03;
-  FR[2] := (LoadLE32(Key, 6) shr 4) and $3ffc0ff;
-  FR[3] := (LoadLE32(Key, 9) shr 6) and $3f03fff;
-  FR[4] := (LoadLE32(Key, 12) shr 8) and $00fffff;
-  FPad[0] := LoadLE32(Key, 16);
-  FPad[1] := LoadLE32(Key, 20);
-  FPad[2] := LoadLE32(Key, 24);
-  FPad[3] := LoadLE32(Key, 28);
+  { Key is validated above, so @Key[0] is always in range. }
+  FR[0] := LoadLE32(@Key[0], 0) and $3ffffff;
+  FR[1] := (LoadLE32(@Key[0], 3) shr 2) and $3ffff03;
+  FR[2] := (LoadLE32(@Key[0], 6) shr 4) and $3ffc0ff;
+  FR[3] := (LoadLE32(@Key[0], 9) shr 6) and $3f03fff;
+  FR[4] := (LoadLE32(@Key[0], 12) shr 8) and $00fffff;
+  FPad[0] := LoadLE32(@Key[0], 16);
+  FPad[1] := LoadLE32(@Key[0], 20);
+  FPad[2] := LoadLE32(@Key[0], 24);
+  FPad[3] := LoadLE32(@Key[0], 28);
   FLeftover := 0;
   FillChar(FH, SizeOf(FH), 0);
 end;
@@ -164,6 +171,7 @@ var
   h0, h1, h2, h3, h4, t0, t1, t2, t3, c: LongWord;
   d0, d1, d2, d3, d4: QWord;
   Off: Integer;
+  P: PByte;
 begin
   Hibit := 0;
   if not Final then
@@ -172,13 +180,15 @@ begin
   s1 := r1 * 5; s2 := r2 * 5; s3 := r3 * 5; s4 := r4 * 5;
   h0 := FH[0]; h1 := FH[1]; h2 := FH[2]; h3 := FH[3]; h4 := FH[4];
 
+  { LoadLE32 takes a pointer (not an open array) so that it can stay inline. }
+  P := @M[0];
   Off := Offset;
   while Count >= 16 do
   begin
-    t0 := LoadLE32(M, Off);
-    t1 := LoadLE32(M, Off + 4);
-    t2 := LoadLE32(M, Off + 8);
-    t3 := LoadLE32(M, Off + 12);
+    t0 := LoadLE32(P, Off);
+    t1 := LoadLE32(P, Off + 4);
+    t2 := LoadLE32(P, Off + 8);
+    t3 := LoadLE32(P, Off + 12);
     h0 := h0 + (t0 and $3ffffff);
     h1 := h1 + (((t0 shr 26) or (t1 shl 6)) and $3ffffff);
     h2 := h2 + (((t1 shr 20) or (t2 shl 12)) and $3ffffff);
@@ -252,6 +262,7 @@ var
   f: QWord;
   i: Integer;
 begin
+  Result := nil;
   if FLeftover > 0 then
   begin
     FBuffer[FLeftover] := 1;

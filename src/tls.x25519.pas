@@ -321,6 +321,7 @@ begin
   for i := 0 to 4 do
     n[i] := (t[i] and mask) or (n[i] and (not mask));
 
+  Result := nil;
   SetLength(Result, X25519KeySize);
   for i := 0 to X25519KeySize - 1 do
     Result[i] := 0;
@@ -442,6 +443,7 @@ function X25519PublicKey(const PrivateKey: TBytes): TBytes;
 var
   Base: TBytes;
 begin
+  Base := nil;
   SetLength(Base, X25519KeySize);
   FillChar(Base[0], X25519KeySize, 0);
   Base[0] := 9;
@@ -469,6 +471,7 @@ function X25519GenerateKeyPair: TX25519KeyPair;
 var
   Raw: TBytes;
 begin
+  Raw := nil;
   SetLength(Raw, X25519KeySize);
   RandomBytes(Raw, X25519KeySize);
   Result.PrivateKey := X25519Clamp(Raw);

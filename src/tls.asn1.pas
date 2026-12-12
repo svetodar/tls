@@ -554,6 +554,7 @@ begin
   else
     content := Node.Data;
 
+  lb := nil;
   { Length (minimal representation) }
   n := Length(content);
   if n < $80 then
@@ -643,6 +644,7 @@ var
 begin
   if AValue = nil then
     raise EASN1Error.Create('ASN1_BuildInteger: nil value');
+  content := nil;
   if AValue.IsZero then
   begin
     SetLength(content, 1);
@@ -684,6 +686,7 @@ function ASN1_BuildBoolean(AValue: Boolean): TASN1Node;
 var
   d: TBytes;
 begin
+  d := nil;
   SetLength(d, 1);
   if AValue then d[0] := $FF else d[0] := $00;
   Result := ASN1_BuildPrimitive(atBoolean, d);
@@ -734,6 +737,7 @@ var
   content, g: TBytes;
 begin
   cnt := 0;
+  parts := nil;
   i := 1;
   while i <= Length(AOID) do
   begin
@@ -788,6 +792,7 @@ function ASN1_BuildBitString(const ABytes: TBytes; AUnusedBits: LongInt): TASN1N
 var
   content: TBytes;
 begin
+  content := nil;
   if (AUnusedBits < 0) or (AUnusedBits > 7) then
     raise EASN1Error.CreateFmt('ASN1_BuildBitString: unused bits %d outside 0..7',
       [AUnusedBits]);
@@ -892,6 +897,7 @@ end;
 { TBytes → string (ASCII). }
 function ASN1_BytesToString(const B: TBytes): string;
 begin
+  Result := '';
   SetLength(Result, Length(B));
   if Length(B) > 0 then
     Move(B[0], PChar(Result)^, Length(B));

@@ -76,6 +76,8 @@ begin
       K := SHA512(K);
     end;
   end;
+  InnerPad := nil;
+  OuterPad := nil;
   SetLength(InnerPad, Block);
   SetLength(OuterPad, Block);
   for i := 0 to Block - 1 do
@@ -116,6 +118,7 @@ procedure THMAC.Final(var Mac: TBytes);
 var
   InnerDigest: TBytes;
 begin
+  InnerDigest := nil;
   FInner.Final(InnerDigest);
   FOuter.Update(InnerDigest);
   FOuter.Final(Mac);
@@ -125,6 +128,7 @@ class function THMAC.Compute(AKind: THashKind; const Key, Data: TBytes): TBytes;
 var
   H: THMAC;
 begin
+  Result := nil;
   H := Create(AKind, Key);
   try
     H.Update(Data);

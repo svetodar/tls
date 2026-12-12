@@ -308,9 +308,11 @@ end;
 function AESCBCEncryptNoPad(const Key, IV, Plain: TBytes): TBytes;
 var
   A: TAES;
-  i, n, off: Integer;
+  i, off: Integer;
   Prev, Tmp: TBytes;
 begin
+  Result := nil;
+  Tmp := nil;
   if Length(IV) <> 16 then
     raise EAESError.Create('AESCBC: IV is not 16 bytes');
   if Length(Plain) mod 16 <> 0 then
@@ -340,6 +342,7 @@ var
   i, off: Integer;
   Prev, Cur, Dec: TBytes;
 begin
+  Result := nil;
   if Length(IV) <> 16 then
     raise EAESError.Create('AESCBC: IV is not 16 bytes');
   if Length(Cipher) mod 16 <> 0 then
@@ -368,6 +371,7 @@ var
   Padded: TBytes;
   n, i: Integer;
 begin
+  Padded := nil;
   n := 16 - (Length(Plain) mod 16);
   SetLength(Padded, Length(Plain) + n);
   if Length(Plain) > 0 then
@@ -478,6 +482,7 @@ var
   i, n: Integer;
   Block: TBytes;
 begin
+  Block := nil;
   Y := Y0;
   n := Length(Data);
   i := 0;
@@ -514,6 +519,7 @@ var
   i, off, n: Integer;
   KS: TBytes;
 begin
+  Result := nil;
   SetLength(Result, Length(Data));
   off := 0;
   while off < Length(Data) do
@@ -534,6 +540,7 @@ var
   Buf: TBytes;
   s, i: Integer;
 begin
+  Buf := nil;
   if Length(IV) = 12 then
   begin
     SetLength(Buf, 16);
@@ -563,6 +570,10 @@ procedure GcmSetup(AES: TAES; const Key, IV: TBytes; out H, J0: TGcm);
 var
   Zero, HBlock: TBytes;
 begin
+  { Key stays in the signature to preserve the established API; H is
+    derived from the AES context that was built from this key. }
+  if Key <> nil then ;
+  Zero := nil;
   SetLength(Zero, 16);
   FillChar(Zero[0], 16, 0);
   AES.EncryptBlock(Zero, HBlock);
@@ -579,6 +590,9 @@ var
   LenBlock, S, ICB: TBytes;
   i: Integer;
 begin
+  LenBlock := nil;
+  S := nil;
+  ICB := nil;
   Y := GHashPadded(H, GcmZero, AAD);
   Y := GHashPadded(H, Y, Cipher);
   SetLength(LenBlock, 16);
@@ -617,6 +631,7 @@ var
   H, J0: TGcm;
   ICB: TBytes;
 begin
+  ICB := nil;
   AES := TAES.Create(Key);
   try
     GcmSetup(AES, Key, IV, H, J0);
@@ -637,6 +652,7 @@ var
   H, J0: TGcm;
   ICB, Tag2: TBytes;
 begin
+  ICB := nil;
   AES := TAES.Create(Key);
   try
     GcmSetup(AES, Key, IV, H, J0);

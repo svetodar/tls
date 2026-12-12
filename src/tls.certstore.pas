@@ -196,6 +196,7 @@ var
   PendingBlank: Boolean;
 begin
   { Built in place: the canonical form is never longer than the input. }
+  Result := '';
   SetLength(Result, Length(AName));
   Len := 0;
   PendingBlank := False;
@@ -229,6 +230,7 @@ const
 var
   i: LongInt;
 begin
+  Result := '';
   SetLength(Result, Length(ASKI) * 2);
   for i := 0 to Length(ASKI) - 1 do
   begin
@@ -843,6 +845,7 @@ begin
   if n < 4 then
     raise EASN1Error.Create('Base64Decode: input too short');
 
+  Result := nil;
   SetLength(Result, (n div 4) * 3);
   case n mod 4 of
     2: SetLength(Result, Length(Result) + 1);
@@ -1068,6 +1071,9 @@ begin
     binary framing, and the reader needs the text as a whole to notice an
     unterminated block at the end. '}
   text := '';
+  {' buf is a scratch buffer that AStream.Read fills completely
+    before any use; FPC cannot see through the stream call. }
+  {$HINTS OFF}
   repeat
     n := AStream.Read(buf, SizeOf(buf));
     if n > 0 then
@@ -1077,6 +1083,7 @@ begin
       Move(buf, text[used + 1], n);
     end;
   until n <= 0;
+  {$HINTS ON}
 
   Result := TCertStore.Create;
   { Both the store and every certificate parsed into it belong to the caller
@@ -1174,6 +1181,7 @@ var
   i: LongInt;
 begin
   { Phase 1: copy every certificate''s DER bytes out of its context. }
+  der := nil;
   ders := nil;
   ctx := nil;
   try

@@ -1245,6 +1245,7 @@ end;
   rejected instead of being encoded with a silently truncated length. }
 function TLS12SDERLength(ALen: Integer): TBytes;
 begin
+  Result := nil;
   if ALen < 0 then
     raise ETLS12Error.CreateFmt(
       'TLS ECDSA-Sig-Value: negative length %d', [ALen]);
@@ -1712,6 +1713,7 @@ begin
     Preferences := TLS12ServerKeyExchangeGroups(AKeyExchange);
   { The groups this server can actually complete for this key exchange, in
     server preference order; the diagnostics quote the same list. }
+  Usable := nil;
   SetLength(Usable, Length(Preferences));
   UsableCount := 0;
   for i := 0 to High(Preferences) do
@@ -2316,6 +2318,7 @@ begin
   SKEOptions.SignatureScheme := SignatureScheme;
   SKEOptions.Signature := Signature;
 
+  Messages := nil;
   SetLength(Messages, 4);
   Messages[0].MsgType := htServerHello;
   Messages[0].Body := BuildTLS12ServerHelloBody(HelloOptions);
@@ -2561,6 +2564,7 @@ begin
   {A record carries at most 2^14 plaintext bytes (RFC 5246, 6.2.1), so a
     larger write becomes several records, each protected on its own (6.2.3).}
   Offset := 0;
+  Part := nil;
   while Offset < Total do
   begin
     Chunk := Total - Offset;

@@ -450,6 +450,7 @@ function THTTPSessionTransport.Write(const ABuffer; ACount: LongInt): LongInt;
 var
   Data: TBytes;
 begin
+  Data := nil;
   if ACount <= 0 then
     Exit(0);
   SetLength(Data, ACount);
@@ -517,6 +518,7 @@ function HTTPMessageBytes(const S: string): TBytes;
 var
   Data: TBytes;
 begin
+  Data := nil;
   SetLength(Data, Length(S));
   if Length(S) > 0 then
     Move(S[1], Data[0], Length(S));

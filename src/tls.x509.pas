@@ -214,6 +214,7 @@ implementation
 { TBytes → string (byte copy; for UTF8String bytes remain UTF-8). }
 function BytesToString(const B: TBytes): string;
 begin
+  Result := '';
   SetLength(Result, Length(B));
   if Length(B) > 0 then
     Move(B[0], PChar(Result)^, Length(B));
@@ -367,6 +368,7 @@ begin
     if (keyNode.TagClass <> tcUniversal) or (keyNode.TagNumber <> Ord(atBitString)) then
       raise EASN1Error.Create('ParseSPKI: subjectPublicKey is not BIT STRING');
     { BIT STRING: [unused_bits][key_bytes] }
+    keyBytes := nil;
     SetLength(keyBytes, Length(keyNode.Data) - 1);
     if Length(keyBytes) > 0 then
       Move(keyNode.Data[1], keyBytes[0], Length(keyBytes));

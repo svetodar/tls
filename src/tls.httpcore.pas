@@ -478,6 +478,7 @@ var
   AtLineStart: Boolean;
 begin
   ALine := '';
+  Buf := '';
   SetLength(Buf, HTTPMaxLineBytes);
   N := 0;
   AtLineStart := AHaveFirst;
@@ -718,6 +719,8 @@ var
   CRLFs: Integer;
 begin
   ABlock := '';
+  Buf := '';
+  C := #0;
   SetLength(Buf, HTTPMaxHeaderBlockBytes + 4);
   N := 0;
   Prev := #0;
@@ -1135,6 +1138,7 @@ var
   Got: LongInt;
 begin
   Result := False;
+  C := #0;
   {Default() rather than FillChar: the caller's record may still hold the
     previous keep-alive request; FillChar dropped its managed references
     without freeing them (a per-request heap leak on kept-alive

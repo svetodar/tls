@@ -51,7 +51,7 @@ uses
     the Sockets unit does not re-export them, so name the unit explicitly. }
   winsock2,
 {$endif}
-  tls.rsa, tls.ec, tls.x509, tls.privkey, tls.tls12,
+  tls.rsa, tls.ec, tls.privkey, tls.tls12,
   tls.tls12server, tls.tls13server;
 
 {--- Configuration -------------------------------------------------------}
@@ -908,7 +908,12 @@ begin
   end;
   Result := (Ret > 0) and (fpFD_ISSET(AFD, ReadySet) <> 0);
 {$else}
-  { Winsock ignores nfds, but the socket value is passed as is customary. }
+  { Winsock ignores nfds, but the socket value is passed as is customary.
+    The explicit fd_count := 0 is the same write FD_ZERO performs (FPC's
+    winsock2 FD_ZERO sets nothing else); it is written directly so the
+    compiler sees ReadySet initialized before FD_SET reads its address,
+    which keeps the "does not seem to be initialized" hint away. }
+  ReadySet.fd_count := 0;
   FD_ZERO(ReadySet);
   FD_SET(AFD, ReadySet);
   SetPtr := @ReadySet;

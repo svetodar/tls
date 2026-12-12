@@ -298,6 +298,8 @@ var
   ds: string;
 begin
   inherited Create;
+  t := 0;
+  hi := 0;
   ds := Trim(S);
   if ds = '' then
     raise EBNError.Create('TBN: empty string');
@@ -496,6 +498,8 @@ var
   i, j, n, m: LongInt;
   carry, lo, hi: QWord;
 begin
+  lo := 0;
+  hi := 0;
   Result := TBN.Create;
   n := Length(FWords);
   m := Length(B.FWords);
@@ -534,6 +538,14 @@ var
   qhat, rhat, plo, phi, u, t, ai, borrow, wa: QWord;
   skipCorr: Boolean;
 begin
+  { Explicit initializations — no allocations, silence FPC hints. }
+  da := nil;
+  db := nil;
+  qa := nil;
+  tmp := nil;
+  rem := nil;
+  plo := 0;
+  phi := 0;
   if B.IsZero then
     raise EBNError.Create('TBN.Divide: division by zero');
   if IsZero then
@@ -813,6 +825,7 @@ function TBN.Modulo(const B: TBN): TBN;
 var
   q: TBN;
 begin
+  q := nil;
   Result := Divide(B, q);
   q.Free;
 end;
@@ -899,6 +912,7 @@ var
   t, newt, tmpT, qs, prod, msb: TSignedBN;
   r, newr, q, rem, one: TBN;
 begin
+  q := nil;
   if M.IsZero then
     raise EBNError.Create('TBN.ModInverse: M = 0');
   t := SBFromInt(0);
@@ -980,6 +994,7 @@ var
   n, q, rem, Divisor: TBN;
   s: string;
 begin
+  q := nil;
   if IsZero then
     Exit('0');
   Divisor := TBN.CreateFromQWord(Base);

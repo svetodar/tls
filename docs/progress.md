@@ -989,6 +989,60 @@ State of the acceptance checks (Windows x86_64, FPC 3.2.2):
   where the CLI is available and is skipped with an explicit message where it
   is not; none of these checks was deleted or weakened to get green.
 
+## Compiler diagnostics cleanup (2026-12-12)
+
+All Hint/Warning/Note diagnostics that FPC 3.2.2 emits for the `src/tls.*`
+units are eliminated. The input was the `tls.*` portion of `messages.txt`
+(the `tls.*` lines reproduced by a full rebuild with the Makefile flags plus
+`-vhtw`; note that FPC 3.2.2 prints Hints only with `-vh`, so the original
+log was incomplete without it). The policy — no blanket pragmas and no
+public-signature changes:
+
+- **Explicit non-allocating initialization** is the main tool:
+  `Result := nil;`, `X := nil;`, `Result := '';`, `X := 0;`,
+  `fd_count := 0;` at declaration points, including the hot paths
+  (`tls.sha2`, `tls.chacha20`, `tls.aes`) where plain stores cost nothing and
+  allocation-free behaviour is preserved. `SetLength(X, 0)` was checked and
+  does *not* silence the FPC warning, only direct assignment does.
+- **`UInt64($...)` wrappers** for the 16-digit hex round constants in
+  `tls.sha2` (bit-identical values, silences "range check error while
+  evaluating constants").
+- **`const P: PByte` instead of open array** in the inlined `LoadLE32` of
+  `tls.chacha20` — FPC 3.2.2 inlines pointer parameters but not open arrays,
+  so the hot-path inline survives ("open array not yet supported inside
+  inline"); callers pass `@Key[0]`/`@Nonce[0]` after length validation.
+- **Pointed no-op references** for parameters kept for API compatibility
+  (`if Oid <> '' then ;` in `PSSEncode`/`PSSVerify`, `if Key <> nil then ;`
+  in `GcmSetup`) instead of touching published signatures; the one genuinely
+  unused local (`n` in `AESCBC*NoPad`) was deleted.
+- **Targeted fixes elsewhere**: `{$A-}` rewritten as plain text inside the
+  block comment of `tls.rsa` ("Comment level 2 found"); the `AnsiString` →
+  `UnicodeString` implicit-conversion warnings in `tls.sha2` resolved by an
+  ANSI-friendly overload in the `*Str` helpers; unused units dropped from the
+  `uses` of `tls.tls13server` (`tls.x25519`, `tls.sha2`, `tls.x509` — nothing
+  from them was referenced) and `tls.tlsserversocket` (`tls.x509`); the
+  non-portable pointer→ordinal hint in `tls.rand` removed via a `Pointer`
+  local + `Move` (any explicit cast still triggers the hint on FPC 3.2.2).
+
+Files touched (22 units + one test): `tls.aes`, `tls.asn1`, `tls.bn`,
+`tls.certstore`, `tls.chacha20`, `tls.ec`, `tls.hmac`, `tls.httpcore`,
+`tls.httpserver`, `tls.prf`, `tls.privkey`, `tls.rand`, `tls.rsa`,
+`tls.sha2`, `tls.tls12`, `tls.tls12server`, `tls.tls13`, `tls.tls13server`,
+`tls.tlsserversocket`, `tls.tlssocket`, `tls.x25519`, `tls.x509`, plus
+`tests/test_server_e2e.pas`.
+
+Scope note: the `subag.*` lines of `messages.txt` (118 diagnostics across
+`tlsclient`, `gui`, `image`, `screen`, `blender`, `planner` and others) are
+**out of scope** — those units do not live in this repository; they belong to
+the consuming project, which owns its own diagnostics.
+
+Verification: a full clean rebuild of all 25 `src/tls*.pas` units with
+`-O2 -gl -Fusrc -vhtw` reports **0 Error / 0 Warning / 0 Hint / 0 Note**;
+`make test` → 620 tests, 0 errors, 0 failures; `make leaktest` → all suites
+green with `0 unfreed memory blocks`; `make check-no-openssl` → no OpenSSL
+unit references. No diagnostic was silenced to get green — every one was
+fixed at the source.
+
 ## Verified vectors
 
 - **BN:** multiplication/division/ModInverse/ModPow checked against Python

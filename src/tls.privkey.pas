@@ -257,6 +257,7 @@ var
   Triple: LongInt;
 begin
   Result := nil;
+  S := '';
   { Line breaks in PEM are formatting, not data. }
   SetLength(S, Length(AText));
   J := 0;

@@ -1100,6 +1100,7 @@ function BytesConcat(const A, B: TBytes): TBytes;
 var
   N, M: Integer;
 begin
+  Result := nil;
   N := Length(A);
   M := Length(B);
   SetLength(Result, N + M);
@@ -1124,6 +1125,7 @@ function HKDFExtract(AHash: THashKind; const Salt, IKM: TBytes): TBytes;
 var
   S: TBytes;
 begin
+  S := nil;
   if Length(Salt) = 0 then
   begin
     SetLength(S, TLS13HashLen(AHash));
@@ -1141,6 +1143,8 @@ var
   HashLen, N, I, Take, Offset: Integer;
   T, Block: TBytes;
 begin
+  Result := nil;
+  T := nil;
   HashLen := TLS13HashLen(AHash);
   if ALen < 0 then
     raise ETLS13Error.Create('HKDF-Expand: negative output length');
@@ -1178,6 +1182,7 @@ var
   Full: AnsiString;
   LabelLen, CtxLen, Offset: Integer;
 begin
+  Result := nil;
   if (ALen < 0) or (ALen > High(Word)) then
     raise ETLS13Error.Create(
       'HKDF-Expand-Label: output length does not fit into uint16');
@@ -1245,6 +1250,7 @@ function PadLeftBytes(const A: TBytes; ALen: Integer): TBytes;
 var
   N, Pad: Integer;
 begin
+  Result := nil;
   N := Length(A);
   if N > ALen then
     raise ETLS13Error.Create('key_share: value longer than the field size');
@@ -1313,6 +1319,7 @@ function TLS13EncodeKeyShareEntry(AGroup: Word;
 var
   N: Integer;
 begin
+  Result := nil;
   N := Length(AKeyExchange);
   if (N < 1) or (N > High(Word)) then
     raise ETLS13Error.CreateFmt(
@@ -1419,6 +1426,7 @@ end;
   extensions (FPC 3.2.2 does not overload "+" for TBytes). }
 function TLS13BufByte(const A: TBytes; B: Byte): TBytes;
 begin
+  Result := nil;
   SetLength(Result, Length(A) + 1);
   if Length(A) > 0 then
     Move(A[0], Result[0], Length(A));
@@ -1457,6 +1465,7 @@ end;
 
 function TLS13DefaultCipherSuites: TTLSCipherSuites;
 begin
+  Result := nil;
   SetLength(Result, 3);
   Result[0] := TLS13CipherAES128GCMSHA256;
   Result[1] := TLS13CipherAES256GCMSHA384;
@@ -1465,6 +1474,7 @@ end;
 
 function TLS13DefaultSupportedGroups: TTLSNamedGroups;
 begin
+  Result := nil;
   SetLength(Result, 3);
   Result[0] := TLS13GroupX25519;
   Result[1] := TLS13GroupSecp256r1;
@@ -1473,6 +1483,7 @@ end;
 
 function TLS13DefaultSignatureSchemes: TTLSSignatureSchemes;
 begin
+  Result := nil;
   SetLength(Result, 3);
   Result[0] := TLSSigECDSA_Secp256r1_SHA256;
   Result[1] := TLSSigECDSA_Secp384r1_SHA384;
@@ -1511,6 +1522,7 @@ function TLS13GenerateKeyShareOffers(
 var
   i: Integer;
 begin
+  Result := nil;
   { Validate every group before any key material is created, so that a
     rejected group never leaves stray private keys behind. }
   for i := 0 to High(AGroups) do
@@ -1541,6 +1553,7 @@ function TLS13KeyShareEntries(
 var
   i: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(AOffers));
   for i := 0 to High(AOffers) do
     Result[i] := AOffers[i].Entry;
@@ -2198,6 +2211,7 @@ var
   msg: TTLSCertificateMessage;
   i: LongInt;
 begin
+  msg.Certificates := nil;
   { TLS 1.3 cert_data is the same DER as the TLS 1.2 ASN.1Cert, and both
     lists run from the leaf to the root, so the message can be handed to the
     TLS 1.2 chain parser without any reinterpretation of the bytes. }
@@ -2260,6 +2274,7 @@ function TLS13CertificateVerifyContent(const AContextString: AnsiString;
 var
   N, Offset: Integer;
 begin
+  Result := nil;
   N := Length(AContextString);
   if N = 0 then
     raise ETLS13Error.Create(
@@ -2286,6 +2301,12 @@ end;
 function TLS13ServerCertificateVerifyContent(AHash: THashKind;
   const ATranscriptHash: TBytes): TBytes;
 begin
+  { AHash is unused here on purpose: the transcript arrives already
+    hashed, and the parameter is kept for public-API compatibility.
+    Referenced via a no-op case so the compiler sees it used. }
+  case AHash of
+    hkSHA256, hkSHA384, hkSHA512: ;
+  end;
   Result := TLS13CertificateVerifyContent(
     TLS13ContextStringServerCertificateVerify, ATranscriptHash);
 end;
@@ -2293,6 +2314,12 @@ end;
 function TLS13ClientCertificateVerifyContent(AHash: THashKind;
   const ATranscriptHash: TBytes): TBytes;
 begin
+  { AHash is unused here on purpose: the transcript arrives already
+    hashed, and the parameter is kept for public-API compatibility.
+    Referenced via a no-op case so the compiler sees it used. }
+  case AHash of
+    hkSHA256, hkSHA384, hkSHA512: ;
+  end;
   Result := TLS13CertificateVerifyContent(
     TLS13ContextStringClientCertificateVerify, ATranscriptHash);
 end;
@@ -2414,6 +2441,7 @@ function TLS13Zeros(AHash: THashKind): TBytes;
 var
   N: Integer;
 begin
+  Result := nil;
   N := TLS13HashLen(AHash);
   SetLength(Result, N);
   if N > 0 then
@@ -2585,6 +2613,7 @@ var
   I: Integer;
   Seq: QWord;
 begin
+  Result := nil;
   if Length(AIV) <> TLS13RecordIVLen then
     raise ETLS13Error.CreateFmt(
       'TLS 1.3 record layer: the write IV must be %d bytes, got %d',
@@ -2603,6 +2632,7 @@ end;
 
 function TLS13RecordAdditionalData(ACiphertextLength: Integer): TBytes;
 begin
+  Result := nil;
   if (ACiphertextLength < 0) or (ACiphertextLength > High(Word)) then
     raise ETLS13Error.CreateFmt(
       'TLS 1.3 record layer: invalid ciphertext length %d',
@@ -2713,6 +2743,7 @@ begin
       [AContentType]);
   ContentLen := Length(AContent);
   Total := TLS13InnerPlaintextLength(ContentLen, APadding);
+  Result := nil;
   SetLength(Result, Total);
   if ContentLen > 0 then
     Move(AContent[0], Result[0], ContentLen);

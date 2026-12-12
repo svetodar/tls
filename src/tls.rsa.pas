@@ -5,7 +5,7 @@ unit tls.rsa;
   PKCS#1 v1.5 and PSS — sign/verify, encrypt/decrypt,
   key generation (Miller-Rabin).
   Implementation for task 06 (docs/tasks/06-rsa.md).
-  Note: TBytes in FPC is 0-based ({$A-} by default). }
+  Note: TBytes in FPC is 0-based (A- by default). }
 
 {$mode objfpc}{$H+}
 
@@ -83,6 +83,7 @@ var
   totalLen: Integer;
   pos: Integer;
 begin
+  out := nil; { Explicit init silences the FPC uninitialized-local heuristic. }
   nParts := 0;
   s := Oid;
   while Length(s) > 0 do
@@ -155,6 +156,8 @@ var
   h: TBytes;
   n: LongInt;
 begin
+  Result := nil; { Explicit init of the managed result (FPC heuristic). }
+  block := nil;   { Explicit init silences the FPC uninitialized-local heuristic. }
   SetLength(Result, Len);
   i := 0;
   counter := 0;
@@ -185,6 +188,8 @@ var
   i, algLen, innerLen: LongInt;
 begin
   oidBytes := OidToDerBytes(Oid);
+  digestInfo := nil; { Explicit inits silence the FPC uninitialized-local heuristic. }
+  em := nil;
   { DigestInfo: a SEQUENCE holding an AlgorithmIdentifier SEQUENCE (OID plus
     NULL) and an OCTET STRING digest. Every length field is the TLV total of
     the element it describes, so the encoding is byte-identical with what
@@ -232,6 +237,7 @@ var
   oidLen, octLen, origLen: LongInt;
 begin
   Result := nil;
+  saved := nil; { Explicit init silences the FPC uninitialized-local heuristic. }
   em := AEM.ToBytes(True);
   if Length(em) < ModLen then
   begin
@@ -290,6 +296,7 @@ var
   raw: TBytes;
   i, n: LongInt;
 begin
+  Result := nil; { Explicit init of the managed result (FPC heuristic). }
   SetLength(Result, Len);
   if X.IsZero then
     Exit;
@@ -308,6 +315,7 @@ var
   em, rnd: TBytes;
   psLen, mLen, i, j: LongInt;
 begin
+  em := nil; { Explicit init silences the FPC uninitialized-local heuristic. }
   mLen := Length(AMessage);
   if ModLen < 11 then
     raise Exception.Create('PKCS1v15 encrypt: modulus too small');
@@ -375,6 +383,16 @@ var
   salt, mprime, h, db, mask, maskedDb, em: TBytes;
   i: LongInt;
 begin
+  { Oid is part of the published API (kept for signature compatibility with
+    PKCS1v15Encode) but PSS does not branch on the hash algorithm; the
+    no-op reference below marks the parameter as used for the compiler. }
+  if Oid <> '' then ;
+  { Explicit initialization of managed locals (FPC dataflow heuristic);
+    empty-array (nil) assignments do not allocate. }
+  mprime := nil;
+  db := nil;
+  maskedDb := nil;
+  em := nil;
   hLen := Length(Digest);
   if SaltLen < 0 then
     SaltLen := hLen;
@@ -433,6 +451,18 @@ var
   diff: Byte;
 begin
   Result := False;
+  { Oid is part of the published API (kept for signature compatibility with
+    PKCS1v15Decode) but PSS verification does not branch on the hash
+    algorithm; the no-op reference below marks the parameter as used for
+    the compiler. }
+  if Oid <> '' then ;
+  { Explicit initialization of managed locals (FPC dataflow heuristic);
+    empty-array (nil) assignments do not allocate. }
+  saved := nil;
+  maskedDb := nil;
+  h := nil;
+  db := nil;
+  mprime := nil;
   hLen := Length(Digest);
   if SaltLen < 0 then
     SaltLen := hLen;

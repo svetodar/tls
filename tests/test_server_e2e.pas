@@ -891,9 +891,14 @@ const
     for. The generated leaf carries localhost in subject and subjectAltName. }
   SNIHost = 'localhost';
 
-  { Readiness bound of one session: generous for a handshake on a slow machine,
-    finite so a client that stops cannot hold the worker past the round. }
-  SessionTimeoutMs = 10000;
+  { Readiness bound of one session: generous for a handshake on a slow machine
+    and under heap tracing (`make leaktest` builds with -gh, which slows every
+    allocation down, so a pure-Pascal TLS 1.3 handshake can outlast the old
+    10 s bound and the session would close mid-handshake, surfacing as a
+    `transport write error` on the client); finite so a client that stops
+    cannot hold the worker past the round. No test depends on the bound
+    firing. }
+  SessionTimeoutMs = 60000;
 
   { Budget for the worker join. The client run is bounded by
     OpenSSLClientTimeoutMs; the session then needs its own read and write

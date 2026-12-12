@@ -423,6 +423,7 @@ begin
   end;
   if Count <= 0 then
     Exit(0);
+  Data := nil;
   SetLength(Data, Count);
   Move(Buffer, Data[0], Count);
   try
@@ -450,6 +451,7 @@ begin
   if Count <= 0 then
     Exit(0);
   try
+    Temp := nil;
     SetLength(Temp, Count);
     N := FClient.Recv(Temp[0], Count);
     if N > 0 then

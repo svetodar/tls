@@ -70,6 +70,7 @@ var
 
 function ZeroBytes(n: LongInt): TBytes;
 begin
+  Result := nil;
   SetLength(Result, n);
   if n > 0 then
     FillChar(Result[0], n, 0);
@@ -77,6 +78,7 @@ end;
 
 function OneBytes(n: LongInt): TBytes;
 begin
+  Result := nil;
   SetLength(Result, n);
   if n > 0 then
     FillChar(Result[0], n, 1);
@@ -84,6 +86,7 @@ end;
 
 function ConcatBytes(const A, B: TBytes): TBytes;
 begin
+  Result := nil;
   SetLength(Result, Length(A) + Length(B));
   if Length(A) > 0 then
     Move(A[0], Result[0], Length(A));
@@ -93,6 +96,7 @@ end;
 
 function BufWith(const Prefix: TBytes; B: Byte): TBytes;
 begin
+  Result := nil;
   SetLength(Result, Length(Prefix) + 1);
   if Length(Prefix) > 0 then
     Move(Prefix[0], Result[0], Length(Prefix));
@@ -108,14 +112,24 @@ var
   block: TBytes;
   i, off, n: LongInt;
   w: QWord;
+  p: Pointer;
 begin
   n := Length(Buf);
   if n = 0 then
     Exit;
+  seed := nil;
   SetLength(seed, 32);
   w := QWord(Trunc(Now * 86400000.0));
   Move(w, seed[0], 8);
-  w := QWord(PtrUInt(@Buf));
+  // The buffer's address is deliberately mixed into the fallback seed as
+  // a minor extra entropy source. The pointer bits are copied via Move in
+  // two stages (pointer -> native-size integer value -> QWord) instead of
+  // an explicit pointer<->ordinal cast: on FPC 3.2.2 any such cast triggers
+  // "Conversion between ordinals and pointers is not portable", while the
+  // resulting seed value is bit-for-bit identical either way.
+  p := @Buf;
+  w := 0;
+  Move(p, w, SizeOf(Pointer));
   Move(w, seed[8], 8);
   Inc(GFallbackCounter, QWord(6364136223846793005));
   w := GFallbackCounter;
@@ -152,6 +166,7 @@ var
   Lib: THandle;
   Fn: TBCryptGenRandom;
 begin
+  Result := nil;
   SetLength(Result, Count);
   if Count = 0 then
     Exit;
@@ -174,6 +189,7 @@ function SystemEntropy(Count: LongInt): TBytes;
 var
   F: TFileStream;
 begin
+  Result := nil;
   SetLength(Result, Count);
   if Count = 0 then
     Exit;
@@ -250,6 +266,7 @@ procedure THmacDRBG.Generate(out Buf: TBytes; Count: LongInt);
 var
   off, n: LongInt;
 begin
+  Buf := nil;
   SetLength(Buf, Count);
   off := 0;
   while off < Count do

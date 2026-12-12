@@ -34,8 +34,8 @@ unit tls.tls13server;
 interface
 
 uses
-  SysUtils, tls.bn, tls.ec, tls.x25519, tls.rsa, tls.privkey,
-  tls.sha2, tls.hmac, tls.rand, tls.x509, tls.tls12, tls.tls13,
+  SysUtils, tls.bn, tls.ec, tls.rsa, tls.privkey,
+  tls.hmac, tls.rand, tls.tls12, tls.tls13,
   tls.tls12server;
 
 {--- ClientHello (RFC 8446, 4.1.2) --------------------------------------- }
@@ -1519,6 +1519,7 @@ var
   Groups: TTLSNamedGroups;
   i: Integer;
 begin
+  Groups := nil;
   SetLength(Groups, Length(AShares));
   for i := 0 to High(AShares) do
     Groups[i] := AShares[i].Group;
@@ -1928,6 +1929,7 @@ function TLS13ServerBufBytes(const A, B: TBytes): TBytes;
 var
   LA, LB: Integer;
 begin
+  Result := nil;
   LA := Length(A);
   LB := Length(B);
   SetLength(Result, LA + LB);
@@ -1941,6 +1943,7 @@ function TLS13ServerBufByte(const A: TBytes; B: Byte): TBytes;
 var
   LA: Integer;
 begin
+  Result := nil;
   LA := Length(A);
   SetLength(Result, LA + 1);
   if LA > 0 then
@@ -1993,6 +1996,7 @@ end;
 function BuildTLS13ServerHelloExtensions(
   const AParams: TTLS13ServerHelloParams): TTLSExtensions;
 begin
+  Result := nil;
   { RFC 8446, 4.1.3 lists exactly these two for a (EC)DHE server hello
     without PSK; the order is the one used by the RFC's own examples. }
   SetLength(Result, 2);

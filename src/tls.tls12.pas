@@ -1298,6 +1298,7 @@ var
   Raw: TBytes;
   Header: TTLSRecordHeader;
 begin
+  Raw := nil;
   SetLength(Raw, TLSRecordHeaderLen);
   TLSReadAll(ATransport, Raw[0], TLSRecordHeaderLen);
   Header := DecodeTLSRecordHeader(Raw);
@@ -1329,6 +1330,7 @@ var
   Offset, Total, Chunk: Integer;
   Part: TBytes;
 begin
+  Part := nil;
   Total := Length(AData);
   if Total = 0 then
   begin
@@ -1386,6 +1388,7 @@ function TLSAEADAdditionalData(ASeqNum: QWord; AContentType: TTLSContentType;
 var
   i: Integer;
 begin
+  Result := nil;
   if (APlainLength < 0) or (APlainLength > TLSRecordMaxPayload) then
     raise ETLS12Error.CreateFmt(
       'TLS AEAD: invalid plaintext length %d', [APlainLength]);
@@ -1405,6 +1408,7 @@ function TLSAEADNonce(AMode: TTLSAEADMode; const AFixedIv,
 var
   i: Integer;
 begin
+  Result := nil;
   case AMode of
     aeadAES128GCM, aeadAES256GCM:
       begin
@@ -1438,6 +1442,7 @@ function TLSAEADEncryptFragment(AMode: TTLSAEADMode; const AKey, AFixedIv,
 var
   Nonce, AAD, Cipher, Tag: TBytes;
 begin
+  Result := nil;
   if Length(APlain) > TLSRecordMaxPayload then
     raise ETLS12Error.CreateFmt(
       'TLS AEAD: plaintext %d bytes exceeds limit 2^14 (%d)',
@@ -1591,6 +1596,7 @@ end;
 function EncodeTLSHandshakeHeader(AType: TTLSHandshakeType;
   ABodyLength: Integer): TBytes;
 begin
+  Result := nil;
   if (ABodyLength < 0) or (ABodyLength > TLSHandshakeMaxLength) then
     raise ETLS12Error.CreateFmt(
       'TLS handshake: invalid body length %d', [ABodyLength]);
@@ -1619,6 +1625,7 @@ var
   Hdr: TBytes;
   BodyLen: Integer;
 begin
+  Result := nil;
   BodyLen := Length(ABody);
   Hdr := EncodeTLSHandshakeHeader(AType, BodyLen);
   SetLength(Result, TLSHandshakeHeaderLen + BodyLen);
@@ -1770,6 +1777,7 @@ var
   i, Total, Offset: Integer;
   MsgBytes: TBytes;
 begin
+  Result := nil;
   Total := 0;
   for i := 0 to High(AMessages) do
     Inc(Total, TLSHandshakeHeaderLen + Length(AMessages[i].Body));
@@ -1872,6 +1880,7 @@ function TLSBufBytes(const A, B: TBytes): TBytes;
 var
   LA, LB: Integer;
 begin
+  Result := nil;
   LA := Length(A);
   LB := Length(B);
   SetLength(Result, LA + LB);
@@ -1886,6 +1895,7 @@ function TLSBufByte(const A: TBytes; B: Byte): TBytes;
 var
   LA: Integer;
 begin
+  Result := nil;
   LA := Length(A);
   SetLength(Result, LA + 1);
   if LA > 0 then
@@ -1939,6 +1949,7 @@ function TLSStringToBytes(const S: string): TBytes;
 var
   i: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(S));
   for i := 1 to Length(S) do
     Result[i - 1] := Byte(S[i]);
@@ -2006,6 +2017,7 @@ const
 var
   i: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(Suites));
   for i := 0 to High(Suites) do
     Result[i] := Suites[i];
@@ -2130,6 +2142,7 @@ const
 var
   i: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(Groups));
   for i := 0 to High(Groups) do
     Result[i] := Groups[i];
@@ -2146,6 +2159,7 @@ const
 var
   i: Integer;
 begin
+  Result := nil;
   SetLength(Result, Length(Schemes));
   for i := 0 to High(Schemes) do
     Result[i] := Schemes[i];
@@ -2861,6 +2875,7 @@ function TLS12PadLeft(const AData: TBytes; ALen: Integer): TBytes;
 var
   i, Offset: Integer;
 begin
+  Result := nil;
   if ALen < 0 then
     raise ETLS12Error.Create('TLS: negative alignment length');
   if Length(AData) > ALen then
@@ -2877,6 +2892,7 @@ end;
 
 function BuildTLS12ECDHEClientKeyExchangeBody(const APublicPoint: TBytes): TBytes;
 begin
+  Result := nil;
   if (Length(APublicPoint) = 0) or (Length(APublicPoint) > 255) then
     raise ETLS12Error.CreateFmt(
       'TLS ClientKeyExchange: ECPoint length %d (need 1..255)',
@@ -2888,6 +2904,7 @@ end;
 
 function BuildTLS12DHEClientKeyExchangeBody(const AYc: TBytes): TBytes;
 begin
+  Result := nil;
   if (Length(AYc) = 0) or (Length(AYc) > $FFFF) then
     raise ETLS12Error.CreateFmt(
       'TLS ClientKeyExchange: DH_Yc length %d (need 1..65535)',
@@ -3505,6 +3522,7 @@ end;
 
 function EncodeTLSChangeCipherSpec: TBytes;
 begin
+  Result := nil;
   SetLength(Result, 1);
   Result[0] := TLSChangeCipherSpec;
 end;
@@ -3756,6 +3774,7 @@ end;
 function EncodeTLSAlert(ALevel: TTLSAlertLevel;
   ADescription: TTLSAlertDescription): TBytes;
 begin
+  Result := nil;
   SetLength(Result, 2);
   Result[0] := TLSAlertLevelToByte(ALevel);
   Result[1] := TLSAlertDescriptionToByte(ADescription);
@@ -4031,6 +4050,7 @@ var
   Offset, Total, Chunk: Integer;
   Part, Frag: TBytes;
 begin
+  Part := nil;
   if not FHandshakeDone then
     raise ETLS12Error.Create('TLS 1.2: Send before handshake complete');
   Total := Length(AData);
